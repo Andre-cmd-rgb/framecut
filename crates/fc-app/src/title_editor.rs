@@ -17,9 +17,7 @@ use gpui::{Context, Entity, Focusable, Pixels, Point, Subscription, Window, prel
 
 use crate::titles::{self, Title};
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
-use crate::ui::title_tile::TitleTile;
 use crate::ui::value_field::ValueSpec;
-use crate::ui::{STATUS_BAR, TOP_BAR};
 use crate::workspace::{InspectorTab, Page, Workspace};
 
 /// The colors offered as swatches: whites, black, and the accents that read on footage.
@@ -40,9 +38,6 @@ const MAX_SIZE: f64 = 25.0;
 
 /// Rows shown even while their line is empty: every template has two.
 const MIN_ROWS: usize = 2;
-
-/// The inspector's height below which the preview tile would push the text out of sight.
-const TILE_MIN_PAGE: f32 = 380.0;
 
 /// What a row of the title is called.
 pub fn row_label(template: &Template, row: usize) -> String {
@@ -234,7 +229,6 @@ pub struct TitleEditor {
     draft: Option<Generator>,
     /// Give this row the keyboard once it is there.
     focus: Option<usize>,
-    tile: Option<TitleTile>,
     /// Bumped with every change of the above, for the cached inspector.
     rev: u64,
 }
@@ -255,10 +249,6 @@ impl TitleEditor {
 
     pub fn color_input(&self) -> Option<&Entity<TextInput>> {
         self.color.as_ref().map(|i| &i.view)
-    }
-
-    pub fn tile(&self) -> Option<&TitleTile> {
-        self.tile.as_ref()
     }
 
     /// The first text field takes the keyboard, all of its text selected.
@@ -338,14 +328,14 @@ impl Workspace {
         }
         let Some((clip, editing)) = editing else {
             if self.title.clip.is_some() {
-                self.drop_title_fields(window);
+                self.drop_title_fields();
             }
             self.title.focus = None;
             return;
         };
         if self.title.clip != Some(clip) {
             let focus = self.title.focus;
-            self.drop_title_fields(window);
+            self.drop_title_fields();
             self.title.clip = Some(clip);
             self.title.focus = focus;
         }
@@ -373,19 +363,7 @@ impl Workspace {
         }
     }
 
-    /// The height the page leaves the inspector, above the timeline.
-    fn page_height(&self, window: &Window) -> f32 {
-        f32::from(window.viewport_size().height)
-            - TOP_BAR
-            - STATUS_BAR
-            - self.bars_height()
-            - self.timeline_shown_height(self.frame_layout.timeline_height)
-    }
-
-    pub(crate) fn drop_title_fields(&mut self, window: &mut Window) {
-        if let Some(tile) = self.title.tile.take() {
-            tile.release(window);
-        }
+    pub(crate) fn drop_title_fields(&mut self) {
         self.title = TitleEditor {
             rev: self.title.rev + 1,
             ..TitleEditor::default()
@@ -429,20 +407,6 @@ impl Workspace {
             });
         }
         self.sync_color(spec.color, window, cx);
-
-        // A low window keeps its room for the text fields.
-        if self.page_height(window) < TILE_MIN_PAGE {
-            if let Some(tile) = self.title.tile.take() {
-                tile.release(window);
-                self.title.rev += 1;
-            }
-            return;
-        }
-        let (width, scale) = (self.frame_layout.inspector_width, window.scale_factor());
-        let theme = cx.global::<crate::theme::Theme>();
-        if TitleTile::update(&mut self.title.tile, spec, width, scale, theme, window) {
-            self.title.rev += 1;
-        }
     }
 
     fn sync_color(&mut self, color: Color, window: &mut Window, cx: &mut Context<Self>) {

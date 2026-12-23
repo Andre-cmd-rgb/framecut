@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use fc_media::VideoFrame;
 use fc_playback::plan::FramePlan;
 
 use crate::D3d11Device;
@@ -33,16 +32,6 @@ impl Gpu {
             return Err(RenderError::TargetChanged);
         }
         prepare(&self.device, &self.assets, plan).map_err(|e| self.device.classify(e))
-    }
-
-    /// Hands the decoder's queued work to the GPU from the decode thread. Decoders share the
-    /// immediate context, so otherwise the present thread's flush (or `Present`) submits it,
-    /// against its deadline. Software frames left nothing queued.
-    pub(crate) fn prepare_frame(&self, frame: &VideoFrame) {
-        if frame.is_gpu() {
-            // SAFETY: submitting recorded work on the device's immediate context.
-            unsafe { self.device.context.Flush() };
-        }
     }
 }
 

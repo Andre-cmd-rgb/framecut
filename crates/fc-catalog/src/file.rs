@@ -2,7 +2,7 @@
 //! key), its [`SourceIdentity`] (for checking and relinking) and the probe result.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fc_core::Time;
 use fc_media::{SourceDescription, StreamDescription, VideoStreamInfo};
@@ -38,6 +38,20 @@ impl FileTime {
                 }
             }
         }
+    }
+}
+
+impl From<FileTime> for SystemTime {
+    fn from(t: FileTime) -> SystemTime {
+        let secs = Duration::from_secs(t.secs.unsigned_abs());
+        let start = if t.secs < 0 {
+            UNIX_EPOCH.checked_sub(secs)
+        } else {
+            UNIX_EPOCH.checked_add(secs)
+        };
+        let time = start.and_then(|s| s.checked_add(Duration::from_nanos(t.nanos.into())));
+        // Only a damaged cache holds a time the system has no word for.
+        time.unwrap_or(UNIX_EPOCH)
     }
 }
 
@@ -277,5 +291,8 @@ mod tests {
                 nanos: 750_000_000
             }
         );
+        for time in [t, before] {
+            assert_eq!(SystemTime::from(FileTime::from_system(time)), time);
+        }
     }
 }

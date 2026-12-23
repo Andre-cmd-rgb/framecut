@@ -3,20 +3,18 @@
 //! Video is not drawn by GPUI. A platform presentation adapter owns a native child surface with
 //! its own GPU swap chain and places it over the viewer area, so UI redraws and video
 //! presentation never wait on each other (see "Viewer presentation" in ARCHITECTURE.md). The
-//! app tells it where the viewer is and whether it is visible, hands its sink to the playback
-//! engine and asks it to regrade the frame on screen while a grade is dragged. Underneath, GPUI
-//! draws a dark area with the timecode and quality, which shows when the surface is hidden or
-//! no adapter is registered.
+//! app tells it where the viewer is and whether it is visible and hands its sink to the playback
+//! engine, which draws every picture, also a paused one again when a grade is dragged. Underneath,
+//! GPUI draws a dark area with the timecode and quality, which shows when the surface is hidden
+//! or no adapter is registered.
 
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
 use fc_playback::VideoSink;
 use fc_power::PowerProfile;
-use fc_render::RenderLook;
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::RawWindowHandle;
 
@@ -56,9 +54,6 @@ pub trait VideoSurface {
     fn sink(&self) -> Option<Arc<dyn VideoSink>> {
         None
     }
-    /// Redraws the frame on screen with a new look, for grading while paused. Cheap to call on
-    /// every mouse move: adapters coalesce requests to the display rate, off the UI thread.
-    fn regrade(&self, _look: RenderLook) {}
     /// The GPU the surface renders on, for the status bar.
     fn adapter_name(&self) -> Option<String> {
         None
@@ -109,8 +104,6 @@ pub struct SurfaceLink {
     surface: Rc<dyn VideoSurface>,
     bounds: Rc<Cell<Option<PhysicalRect>>>,
     visible: Rc<Cell<Option<bool>>>,
-    /// False while the window is minimized or covered: nothing is regraded.
-    on_screen: Rc<Cell<bool>>,
 }
 
 impl fmt::Debug for SurfaceLink {
@@ -128,13 +121,7 @@ impl SurfaceLink {
             surface: Rc::from(surface),
             bounds: Rc::new(Cell::new(None)),
             visible: Rc::new(Cell::new(None)),
-            on_screen: Rc::new(Cell::new(true)),
         }
-    }
-
-    /// The window was minimized or covered (`false`), or can be seen again.
-    pub fn set_on_screen(&self, on_screen: bool) {
-        self.on_screen.set(on_screen);
     }
 
     /// Called from the viewer element's prepaint with its layout bounds.
@@ -158,12 +145,6 @@ impl SurfaceLink {
         self.surface.sink()
     }
 
-    pub fn regrade(&self, look: RenderLook) {
-        if self.on_screen.get() {
-            self.surface.regrade(look);
-        }
-    }
-
     pub fn adapter_name(&self) -> Option<String> {
         self.surface.adapter_name()
     }
@@ -173,86 +154,10 @@ impl SurfaceLink {
     }
 }
 
-/// Runs the latest of a stream of requests on one worker thread, dropping the ones it could
-/// not get to. While a regrade presents (which can wait for the display), newer looks replace
-/// the queued one, so the viewer follows a slider at the display rate and the UI never blocks.
-/// The worker sleeps on a condition variable when idle; nothing polls.
-pub struct Latest<T: Send + 'static> {
-    shared: Arc<(Mutex<LatestSlot<T>>, Condvar)>,
-    worker: Option<JoinHandle<()>>,
-}
-
-struct LatestSlot<T> {
-    pending: Option<T>,
-    shutdown: bool,
-}
-
-impl<T: Send + 'static> fmt::Debug for Latest<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Latest")
-    }
-}
-
-impl<T: Send + 'static> Latest<T> {
-    pub fn new(name: &str, mut run: impl FnMut(T) + Send + 'static) -> Latest<T> {
-        let shared = Arc::new((
-            Mutex::new(LatestSlot {
-                pending: None,
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
-        let worker_shared = Arc::clone(&shared);
-        let worker = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let (slot, cv) = &*worker_shared;
-                loop {
-                    let next = {
-                        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if s.shutdown {
-                                return;
-                            }
-                            if let Some(v) = s.pending.take() {
-                                break v;
-                            }
-                            s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    run(next);
-                }
-            })
-            .map_err(|e| log::error!("cannot start {name}: {e}"))
-            .ok();
-        Latest { shared, worker }
-    }
-
-    /// Queues `value`, replacing a request that has not started yet.
-    pub fn submit(&self, value: T) {
-        let (slot, cv) = &*self.shared;
-        slot.lock().unwrap_or_else(|e| e.into_inner()).pending = Some(value);
-        cv.notify_one();
-    }
-}
-
-impl<T: Send + 'static> Drop for Latest<T> {
-    fn drop(&mut self) {
-        let (slot, cv) = &*self.shared;
-        slot.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
-        cv.notify_one();
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{point, px, size};
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn logical_to_physical() {
@@ -297,31 +202,5 @@ mod tests {
         link.set_visible(false);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
         assert!(link.sink().is_none());
-    }
-
-    #[test]
-    fn latest_skips_requests_it_could_not_get_to() {
-        // The worker blocks on the first request until released; meanwhile three more arrive
-        // and only the last one runs.
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let latest = Latest::new("test-latest", move |v: u32| {
-            if v == 1 {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }
-            done_tx.send(v).unwrap();
-        });
-        latest.submit(1);
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        latest.submit(2);
-        latest.submit(3);
-        latest.submit(4);
-        release_tx.send(()).unwrap();
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 4);
-        drop(latest);
-        assert!(done_rx.try_recv().is_err());
     }
 }

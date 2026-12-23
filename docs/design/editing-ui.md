@@ -231,7 +231,7 @@ Rows are focusable (`↑`/`↓`), `Enter` or double-click runs the row's command
 
 Model: `Edit::PlaceGenerator { tracks, placement, generator, duration }`, `Edit::SetGenerator { clip, generator }`, `Generator::title(fc_titles::FORMAT_VERSION, spec.to_value())`, `TitleSpec::from_value(clip.generator.params)`, `Generator::solid_color(rgb)`, `Clip::is_generator()`, `fc_titles::{Template, TitleLine, Align, Color, SafeArea, Backing, Shadow, layout, safe_rect, render, TitleCache}`.
 
-Depends on the engine drawing titles in the viewer ("Compositing in playback" in `TODO.md`). Until it does, the inspector shows a preview tile (2.3) so the editor is usable and testable on its own.
+The viewer draws titles like every other layer, so it is the preview while one is edited.
 
 ### 2.1 Adding a title
 
@@ -257,11 +257,6 @@ Shown when the first selected clip is a title. Otherwise the tab says `Select a 
 ```
 ┌ Inspector  Amina Haddad ──────────────────────┐
 │ [ Cut ][ Color ][ Audio ][ Title ]            │
-│ ┌───────────────────────────────────────────┐ │  preview tile, 16:9, inspector width − 24
-│ │                                           │ │  only until the viewer composites titles
-│ │  Amina Haddad                             │ │
-│ │  Guide, Essaouira                         │ │
-│ └───────────────────────────────────────────┘ │
 │ TEMPLATE                                      │
 │ [ Title | Lower third | Place and date ]      │  segmented, full width
 │ TEXT                                          │
@@ -303,13 +298,11 @@ Field by field:
 
 **Undo.** Each committed field is one `Edit::SetGenerator { clip, generator: Generator::title(FORMAT_VERSION, spec.to_value()) }`. While typing, the uncommitted spec is shown through the edit preview (0.3 C) loaded into the timeline transport (`Transport::load(Program::Timeline(preview))`), at most once per keystroke. Toggles, segments and swatches commit at once.
 
-**Preview tile.** `fc_titles::render(&spec, w, h, PixelFormat::Rgba8)` at the tile's pixel size, on `viewer_bg`, re-rendered only when `spec.appearance_key()` changes; left out when the page is lower than 380 px, so the text fields stay in sight. Remove the tile (`ui/title_tile.rs`) when the viewer draws titles.
-
 **Errors.** `TitleSpec::from_value` fails (`SpecError::NewerVersion`): the tab shows `This title was made by a newer Framecut and can't be edited here. It is kept as it is.` and no controls. Text beyond `fc_titles::MAX_TEXT_CHARS` (4000): the field stops accepting input and its border turns `error` with the tooltip `Titles show the first 4,000 characters.`
 
 ### 2.4 Safe-area guides in the viewer — **should**
 
-Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra present when guides change while paused (as `regrade` does).
+Drawn by the renderer over the presented picture (rule 3), never into exports. **Missing:** `VideoSurface::set_guides(Option<ViewerGuides>)` in `fc-app/src/viewer.rs`, implemented in `fc-gpu-d3d11`'s present pass; one extra draw when guides change while paused (the viewer calls its target-change listener, and the engine draws the frame again).
 
 ```rust
 struct ViewerGuides { rects: Vec<GuideRect>, center_cross: bool }   // normalized 0..1 of the picture
@@ -954,12 +947,12 @@ Each chunk is one task for one agent, testable on its own. "Test" lists what `ca
 | 8 | **Waveforms** | `WaveformService` in `Library`, requests by visibility, image cache, drawing, states, toggle, power and health hooks | Cache key changes exactly when it should; no recompute on a playhead-only redraw (count renders); gain and fade scale columns; clipping columns marked; background requests don't run on the battery profile |
 | 9 | **Trim modes and drag loop** | Mode switch, zones, `Roll`/`RippleTrim` drags through preview, limits, snap targets and snap line, viewer readouts, one-up picture | Zone hit-testing at a cut (5/7/5) and at free edges; fade handle priority; drag stops at the last valid delta and reports the reason; ripple preview moves later clips; snap line target; `Esc` cancels with no undo step |
 | 10 | **Keyboard trims** | `V`, `U`, nudges by selection and mode, trim and ripple to playhead | Each nudge row of the table; one undo step each; limit does nothing and reports |
-| 11 ∥ | **Title editor** | Title tab, preview tile, template switch rule, text commit and live preview, color, align, box, shadow, margins, fades, date fill, refill | Template switch keeps text and color and swaps backing/shadow; one `SetGenerator` per committed field; date format; UTC helper; refill overwrites only untouched lines; newer-version title is read-only |
+| 11 ∥ | **Title editor** | Title tab, template switch rule, text commit and live preview, color, align, box, shadow, margins, fades, date fill, refill | Template switch keeps text and color and swaps backing/shadow; one `SetGenerator` per committed field; date format; UTC helper; refill overwrites only untouched lines; newer-version title is read-only |
 | 12 ∥ | **Recovery** | Sidecar on autosave, `list_recoveries`, stale purge, bar, restore, discard with undo, `Don't Save` deletes the copy | Listing with stale, unreadable and never-saved copies; restore points the file at the original and marks it dirty; discard renames and undo restores; purge of `.discarded` |
 | 13 | **Deliver** | Range, destination, inline checks, footer by power state, queue model and rows, `ExportHandle` wiring, power transitions, status item, notices, quit prompt | Queue state machine driven by fake `ExportEvent`s for every row state; unique-name rule; checks disable the buttons; battery → plugged starts waiting jobs in order; progress repaint rate |
 | 14 ∥ | **Transport** | Rate chip, sound-off mark, health wiring and indicator, playhead snapping, scrub auto-scroll, timecode entry | Chip text per rate; health change notifies once; indicator copy uses `render_size`; timecode parser (`1:02:03:04`, `12:00`, `+12`) |
 | 15 | **Fade handles and badges** | On-clip handles, ramps, readout, gain and opacity badges | Handle position from fade length; clamp against the other fade; title clips write `TitleSpec` fades, others `Opacity`/`Gain`; hidden on edges with transitions |
 | 16 | **Toolbox** | `[ Media | Toolbox ]`, rows, keyboard, drag onto cuts and lanes, new-track strip | Drop targets within 12 px of a cut; drop on a lane places at the snapped time; `Enter` equals the command |
-| 17 | **Engine-backed extras** (after the engine round) | Safe-area guides (`set_guides`), two-up (`show_pair`), slip drag in Trim mode, remove the title preview tile | Guide rectangles from `SafeArea` and `layout`; guides hidden while playing; pair times for roll and slip |
+| 17 | **Engine-backed extras** (after the engine round) | Safe-area guides (`set_guides`), two-up (`show_pair`), slip drag in Trim mode | Guide rectangles from `SafeArea` and `layout`; guides hidden while playing; pair times for roll and slip |
 
 Suggested first wave: 1, then 2 and 3 together, then 4, 6, 7, 11 and 12 in parallel.

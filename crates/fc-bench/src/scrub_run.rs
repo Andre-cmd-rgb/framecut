@@ -13,8 +13,9 @@ use fc_playback::trace::{Fate, Interaction, SeekIntent};
 use fc_playback::{Engine, EngineConfig, ProbeResolver, SourceResolver, VideoSink};
 use fc_power::{PowerMonitor, ProfileKind, UserOverride};
 
+use crate::run::{cpu_seconds, device_held};
 use crate::scrub::{self, GestureRun, ScrubReport, SeekRun};
-use crate::{Args, repo_root, run::cpu_seconds, script};
+use crate::{Args, repo_root, script};
 
 /// Bumped on every position report (after every picture the engine shows), so the run waits
 /// for pictures without polling.
@@ -157,6 +158,13 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         let shows = shows.clone();
         engine.on_position(move |_, _| shows.bump());
     }
+    // Without a device no picture comes: the waits end at once, and the run after them.
+    {
+        let shows = shows.clone();
+        engine.on_device_loss(move |_| shows.bump());
+    }
+    let done =
+        |id: u64| engine.interaction(id).is_some_and(|i| finished(&i)) || device.lost().is_some();
 
     let seq = Arc::new(
         script
@@ -183,6 +191,7 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let t_start = Instant::now();
     engine.set_timeline(seq.clone(), resolver.clone());
     if !shows.wait(Duration::from_secs(10), || *shows.count.lock().unwrap() > 0) {
+        device_held(&device)?;
         return Err("the first picture never came".into());
     }
     engine.reset_interactions();
@@ -191,9 +200,8 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let mut cold = Vec::new();
     for &f in &plan.cold {
         let id = request(&engine, at(f), None);
-        shows.wait(PATIENCE, || {
-            engine.interaction(id).is_some_and(|i| finished(&i))
-        });
+        shows.wait(PATIENCE, || done(id));
+        device_held(&device)?;
         cold.push(SeekRun { id });
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -204,9 +212,8 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let t0 = Instant::now();
     for &f in &plan.isolated {
         let id = request(&engine, at(f), None);
-        shows.wait(PATIENCE, || {
-            engine.interaction(id).is_some_and(|i| finished(&i))
-        });
+        shows.wait(PATIENCE, || done(id));
+        device_held(&device)?;
         isolated.push(SeekRun { id });
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -240,9 +247,8 @@ fn run_inner(args: &Args) -> Result<i32, String> {
         let release_ms = engine
             .interaction(last_move_id)
             .map_or(0.0, |i| i.submit_ms + interval.as_secs_f64() * 1000.0);
-        shows.wait(PATIENCE, || {
-            engine.interaction(last_id).is_some_and(|i| finished(&i))
-        });
+        shows.wait(PATIENCE, || done(last_id));
+        device_held(&device)?;
         // Anything shown late would show here: a stale picture after the final one.
         std::thread::sleep(Duration::from_millis(120));
         gestures.push(GestureRun {

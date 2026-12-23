@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 
 use fc_color::ProfileRegistry;
 use fc_ffmpeg::FfmpegProvider;
-use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, RenderLook, Viewer};
-use fc_media::{GpuDevice, ProviderRegistry, VideoFrame};
+use fc_gpu_d3d11::{AdapterPreference, D3d11Device, OffscreenSink, Viewer};
+use fc_media::{GpuDevice, ProviderRegistry};
+use fc_playback::plan::{FramePlan, Target};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackState, PreviewQuality, ProbeResolver, SinkPresent,
+    Engine, EngineConfig, PlaybackState, PreviewQuality, ProbeResolver, SinkError, SinkPresent,
     SourceResolver, VideoSink,
 };
 use fc_power::{GpuPreference, PowerMonitor, ProfileKind, UserOverride};
+use fc_render::OutputEncoding;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -149,14 +151,14 @@ struct EnergyLog {
     playing: Option<(f64, f64)>,
 }
 
-/// Passes every call to the real sink and, while armed, notes which source frame each
-/// present showed and for which timeline frame, for the frame checks. One push into
-/// preallocated room per present.
+/// Passes every call to the real sink and, while armed, notes which source frame (the topmost
+/// file's) was on screen for each timeline frame, for the frame checks. One push into
+/// preallocated room per frame.
 ///
-/// The sink call doesn't say which timeline frame it is for; the engine's position report
-/// right after it (on the same present thread, after the trace event) does. So each call
-/// leaves its picture pending and the next report while playing files it under that frame:
-/// the checks then pair trace events and pictures by index, exactly.
+/// The engine reports each frame's position right after drawing it (on the same present
+/// thread, after the trace event), or after finding the same picture on screen and drawing
+/// nothing. So the last picture drawn is what is on screen for the frame reported, and the
+/// checks pair trace events and pictures by index, exactly.
 struct RecordingSink {
     inner: Arc<dyn VideoSink>,
     rate: FrameRate,
@@ -166,20 +168,20 @@ struct RecordingSink {
 
 #[derive(Default)]
 struct ShownLog {
-    /// The picture of the last sink call, until a position report files it.
-    pending: Option<Option<Picture>>,
+    /// The picture on screen, once there is one.
+    on_screen: Option<Option<Picture>>,
     shown: Vec<Shown>,
 }
 
 impl RecordingSink {
     fn note(&self, picture: Option<Picture>) {
-        self.log.lock().unwrap().pending = Some(picture);
+        self.log.lock().unwrap().on_screen = Some(picture);
     }
 
-    /// The engine reported `due` after a present (or a pause or stop, which drew nothing).
+    /// The engine reported `due` after a frame (or a pause or stop, which don't count).
     fn presented(&self, due: Time, state: PlaybackState) {
         let mut log = self.log.lock().unwrap();
-        let Some(picture) = log.pending.take() else {
+        let Some(picture) = log.on_screen else {
             return;
         };
         if state == PlaybackState::Playing && self.armed.load(Ordering::SeqCst) {
@@ -193,22 +195,30 @@ impl VideoSink for RecordingSink {
     fn device(&self) -> Option<Arc<dyn GpuDevice>> {
         self.inner.device()
     }
-    fn show(&self, frame: VideoFrame, look: RenderLook) -> Result<SinkPresent, String> {
-        self.note(Some(Picture {
-            pts: frame.pts,
-            duration: frame.duration,
-        }));
-        self.inner.show(frame, look)
+    fn target(&self, output: OutputEncoding) -> Target {
+        self.inner.target(output)
     }
-    fn show_gap(&self) -> Result<SinkPresent, String> {
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), SinkError> {
+        self.inner.prepare_plan(plan)
+    }
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+        let present = self.inner.show_plan(plan)?;
+        self.note(plan.top_picture().map(|p| Picture {
+            pts: p.actual_pts,
+            duration: p.frame.frame().duration,
+        }));
+        Ok(present)
+    }
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+        let present = self.inner.show_gap()?;
         self.note(None);
-        self.inner.show_gap()
+        Ok(present)
     }
     fn set_preview_quality(&self, quality: PreviewQuality, redraw: bool) -> bool {
         self.inner.set_preview_quality(quality, redraw)
     }
-    fn prepare(&self, frame: &VideoFrame) {
-        self.inner.prepare(frame)
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.on_target_change(listener)
     }
 }
 
@@ -311,7 +321,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         rate: seq.frame_rate(),
         armed: AtomicBool::new(false),
         log: Mutex::new(ShownLog {
-            pending: None,
+            on_screen: None,
             shown: Vec::with_capacity(room),
         }),
     });
@@ -349,6 +359,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         let mut editor = editor;
         let edits = edits.clone();
         let recorder = recorder.clone();
+        let device = device.clone();
         let mut rail = rail;
         let idle_seconds = args.idle_seconds;
         std::thread::spawn(move || {
@@ -376,6 +387,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
             let mut next_edit = editor.as_ref().map(|e| e.every);
             while t0.elapsed().as_secs_f64() < seconds - 0.5
                 && engine.state() == PlaybackState::Playing
+                && device.lost().is_none()
             {
                 let end = Duration::from_secs_f64(seconds);
                 let wake = next_sample.min(next_edit.unwrap_or(end)).min(end);
@@ -437,6 +449,7 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
     if !finished.load(Ordering::SeqCst) {
         return Err("window closed before the run finished".into());
     }
+    device_held(&device)?;
 
     // Saved with the summary once the run is judged (a failed run must not replace the
     // baseline's trace).
@@ -452,13 +465,14 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
         Some(Resolved {
             name: r.path.file_name()?.to_string_lossy().into_owned(),
             start: r.start,
+            rounded: r.rounded,
         })
     };
     let audio_clock = audio_driven.load(Ordering::SeqCst);
     let checks = check::check_frames(&seq, &events, &shown, &resolve, audio_clock);
     if coverage.needs_compositing > 0 {
         eprintln!(
-            "compositing: {} of {} frames need it (the engine shows the top file layer there)",
+            "compositing: {} of {} frames need it",
             coverage.needs_compositing, coverage.frames
         );
     }
@@ -538,9 +552,19 @@ pub fn run(args: &Args) -> Result<(RunReport, Vec<fc_playback::TraceEvent>), Str
     Ok((report, events))
 }
 
-/// Edits the timeline during playback: a grade change on the clip under the playhead (the
-/// frames queued ahead must be decoded again), then one on the last clip (nothing near the
-/// playhead changes), in turn.
+/// Fails when the graphics device was lost since the run began. Also when the sink has another
+/// one by now: what the run measured includes the change, and is no use to compare.
+pub(crate) fn device_held(device: &D3d11Device) -> Result<(), String> {
+    device.lost().map_or(Ok(()), |loss| {
+        Err(format!(
+            "the graphics device was lost during the run ({loss}); measure again"
+        ))
+    })
+}
+
+/// Edits the timeline during playback: a grade change on the clip under the playhead (it
+/// shows on the next frame, with the frames queued ahead), then one on the last clip (nothing
+/// near the playhead changes), in turn.
 struct Editor {
     project: fc_timeline::Project,
     sequence: usize,

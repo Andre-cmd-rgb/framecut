@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TrackId};
 use fc_media::{ProviderRegistry, VideoStreamInfo};
-use fc_playback::grade::LutCache;
 use fc_playback::{PlaybackHealth, PreviewQuality};
 use fc_power::{PowerProfile, PreviewCeiling, ProfileKind};
 use fc_timeline::{
@@ -285,7 +284,6 @@ pub struct Workspace {
     /// What the viewer shows, from the engine's sink.
     pub shown: Option<Shown>,
     pub(crate) resolver: Arc<CatalogResolver>,
-    pub(crate) luts: LutCache,
     pub(crate) hub: Option<Rc<PlaybackHub>>,
     /// The engine's latest word on playback health (at risk, preview stepped down).
     pub health: PlaybackHealth,
@@ -412,10 +410,12 @@ impl Workspace {
         let (status_tx, status_rx) = mpsc::unbounded::<(Slot, TransportStatus)>();
         let (health_tx, mut health_rx) = mpsc::unbounded::<PlaybackHealth>();
         let (devices_tx, mut devices_rx) = mpsc::unbounded::<DeviceReport>();
+        let (shown_tx, mut shown_rx) = mpsc::unbounded::<()>();
         let playback_events = PlaybackEvents {
             status: status_tx,
             health: health_tx,
             devices: devices_tx,
+            shown: shown_tx,
         };
         let playback = Playback::new(
             &surface,
@@ -463,6 +463,22 @@ impl Workspace {
             }
         });
 
+        let shown_task = cx.spawn(async move |this, cx| {
+            while shown_rx.next().await.is_some() {
+                while shown_rx.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| {
+                        if this.refresh_shown() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut power_rx = init.power_changes;
         let power_task = cx.spawn(async move |this, cx| {
             while let Some(mut profile) = power_rx.next().await {
@@ -483,7 +499,7 @@ impl Workspace {
             cx.notify();
         });
         // Minimized or covered, the window is not drawn (GPUI asks for no frames) and the
-        // viewer neither presents nor regrades.
+        // engine decodes and draws nothing.
         let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.set_on_screen(visibility.is_visible(), cx);
         });
@@ -597,7 +613,6 @@ impl Workspace {
             waves,
             shown: None,
             resolver,
-            luts: LutCache::default(),
             hub: playback.hub,
             health: PlaybackHealth::default(),
             alerts: Default::default(),
@@ -627,6 +642,7 @@ impl Workspace {
                 library_task,
                 health_task,
                 devices_task,
+                shown_task,
             ],
             _appearance: appearance,
             _visibility: visibility,
@@ -867,7 +883,7 @@ impl Workspace {
     pub fn decode_label(&self) -> Option<String> {
         let shown = self.shown?;
         let (gpu, width, height) = match shown {
-            Shown::Gap => return None,
+            Shown::Gap | Shown::Graphics => return None,
             Shown::Frame { gpu, width, height } => (gpu, width, height),
         };
         let source = self.viewed_media().and_then(|m| {
@@ -958,24 +974,24 @@ impl Workspace {
             changed |= self.source_rate != s.rate;
             self.source_rate = s.rate;
         }
-        let shown = self.hub.as_ref().and_then(|h| h.shown());
-        changed |= shown != self.shown;
-        self.shown = shown;
-        self.note_decode(shown);
+        changed |= self.refresh_shown();
         if changed {
             cx.notify();
         }
         !self.timeline_rate.is_zero() || !self.source_rate.is_zero()
     }
 
+    /// Takes over what the viewer shows now. Returns whether that is something else.
+    fn refresh_shown(&mut self) -> bool {
+        let shown = self.hub.as_ref().and_then(|h| h.shown());
+        let changed = shown != self.shown;
+        self.shown = shown;
+        self.note_decode(shown);
+        changed
+    }
+
     pub(crate) fn reload_timeline_program(&mut self) {
-        // Before/after: the same timeline without grades.
-        let seq = self
-            .grade
-            .bypass
-            .then(|| crate::grade::without_grades(&self.project, self.seq))
-            .flatten()
-            .unwrap_or_else(|| self.sequence().clone());
+        let seq = self.sequence().clone();
         self.timeline_transport.load(Program::Timeline(seq));
         self.tl.edit.view.reloaded();
         self.live.reloaded();
@@ -1070,6 +1086,10 @@ impl Workspace {
         self.values.drop_scrub();
         self.live = LiveEdit::default();
         self.reload_timeline_program();
+        // Once the engine has the new timeline, so the picture goes straight to it.
+        if self.grade.drag.is_some() {
+            self.cancel_grade_drag();
+        }
         self.project_changed(cx);
         cx.notify();
     }
@@ -1117,10 +1137,9 @@ impl Workspace {
         }
     }
 
-    /// The window became visible or was minimized or covered. Hidden, the viewer skips
-    /// frames and regrades (playback and sound go on); visible again, it catches up.
+    /// The window became visible or was minimized or covered. Hidden, the engine decodes and
+    /// draws nothing (playback and sound go on); visible again, it catches up.
     pub(crate) fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
-        self.surface.set_on_screen(on_screen);
         if let Some(h) = &self.hub {
             h.set_on_screen(on_screen);
         }
@@ -1877,7 +1896,7 @@ impl Workspace {
         self.levels.drop_drags();
         self.values = ValueEdit::default();
         self.live = LiveEdit::default();
-        self.drop_title_fields(window);
+        self.drop_title_fields();
         self.autosave_task = None;
         // The old project's autosave trouble is not this one's (yet).
         self.alerts.clear(crate::alerts::AlertKind::AutosaveFailed);

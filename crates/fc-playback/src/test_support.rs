@@ -29,10 +29,12 @@ pub(crate) fn color_setup() -> ColorSetup {
 pub(crate) fn source(path: &Path) -> ResolvedSource {
     ResolvedSource {
         path: path.to_path_buf(),
+        version: None,
         stream: 0,
         rotation: 0,
         color: color_setup(),
         start: Time::ZERO,
+        rounded: None,
         audio_stream: None,
         pixel_aspect: (1, 1),
         is_proxy: false,

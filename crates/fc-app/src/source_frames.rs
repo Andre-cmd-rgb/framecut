@@ -593,13 +593,15 @@ mod tests {
     use fc_media::{
         ChromaSubsampling, ColorPrimaries, ColorRange, ColorTags, Container, EncodePreferences,
         MatrixCoefficients, ProResProfile, RateControl, Rgba16Picture, TransferCharacteristic,
-        VideoCodec, VideoEncoding, VideoFrame, WriterSpec,
+        VideoCodec, VideoEncoding, WriterSpec,
     };
+    use fc_playback::plan::{FramePlan, Target};
     use fc_playback::{
-        AudioSource, EngineConfig, ResolvedSource, SinkPresent, SourceResolver, VideoSink,
+        AudioSource, EngineConfig, ResolvedSource, SinkError, SinkPresent, SourceResolver,
+        VideoSink,
     };
     use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride, decide};
-    use fc_render::RenderLook;
+    use fc_render::{Finish, OutputEncoding};
 
     use super::*;
     use crate::playback::PlaybackHub;
@@ -898,12 +900,28 @@ mod tests {
     struct Screen(Mutex<mpsc::Sender<Time>>);
 
     impl VideoSink for Screen {
-        fn show(&self, frame: VideoFrame, _: RenderLook) -> Result<SinkPresent, String> {
-            let _ = self.0.lock().unwrap().send(frame.pts);
+        fn target(&self, output: OutputEncoding) -> Target {
+            Target {
+                width: 320,
+                height: 240,
+                finish: Finish {
+                    output,
+                    dither_bits: Some(8),
+                },
+                matte: [0.0; 3],
+                device: 0,
+                surface: 0,
+            }
+        }
+        fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+            let picture = plan
+                .top_picture()
+                .ok_or_else(|| SinkError::Failed("no gaps in a source clip".into()))?;
+            let _ = self.0.lock().unwrap().send(picture.frame.frame().pts);
             Ok(SinkPresent::default())
         }
-        fn show_gap(&self) -> Result<SinkPresent, String> {
-            Err("no gaps in a source clip".into())
+        fn show_gap(&self) -> Result<SinkPresent, SinkError> {
+            Err(SinkError::Failed("no gaps in a source clip".into()))
         }
     }
 
@@ -994,6 +1012,7 @@ mod tests {
         let profiles = crate::testing::profiles();
         let resolver = Only(ResolvedSource {
             path,
+            version: None,
             stream: 0,
             rotation: 0,
             color: fc_render::ColorSetup::from_profile(
@@ -1003,6 +1022,7 @@ mod tests {
                 depth,
             ),
             start: Time::ZERO,
+            rounded: None,
             audio_stream: None,
             pixel_aspect: (1, 1),
             is_proxy: false,

@@ -4,10 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use fc_media::VideoFrame;
-use fc_playback::PreviewQuality;
 use fc_playback::plan::{FramePlan, Target as PlanTarget};
-use fc_render::{OutputEncoding, RenderLook};
+use fc_playback::{PreviewQuality, SinkError, SinkPresent};
+use fc_render::OutputEncoding;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -66,6 +65,9 @@ struct State {
     /// Counts changes of the size frames render at and of the device
     /// ([`PlanTarget::surface`]).
     surface: u64,
+    /// Replacements of a lost device to fail, for tests.
+    #[cfg(test)]
+    fail_replacements: u32,
 }
 
 impl State {
@@ -114,6 +116,11 @@ impl State {
 
     /// Moves to a new device, once the one it has is lost.
     fn replace_device(&mut self) -> Result<(), RenderError> {
+        #[cfg(test)]
+        if let Some(left) = self.fail_replacements.checked_sub(1) {
+            self.fail_replacements = left;
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL).into());
+        }
         let device = self.renderer.device().replacement()?;
         let full = Target::new(&device, self.full.size)?;
         self.renderer = Renderer::new(device)?;
@@ -129,7 +136,10 @@ impl State {
 /// scaling is done by the compositor, so it has no counterpart here).
 ///
 /// A lost device is replaced by the show that finds it: that show fails with
-/// [`RenderError::DeviceLost`], and the listener is called as [`crate::Viewer`] does.
+/// [`RenderError::DeviceLost`], and the listener is called as [`crate::Viewer`] does. Unlike the
+/// viewer it has no thread that keeps trying: when that fails too, only the next show tries
+/// again. The playback engine shows nothing without a device; it asks for one when it plays or
+/// seeks and in `Engine::try_device`.
 pub struct OffscreenSink {
     state: Mutex<State>,
     /// The device generation, for the decode thread while `state` is held for a draw. Taken
@@ -165,6 +175,8 @@ impl OffscreenSink {
                 reduced: None,
                 quality: PreviewQuality::Full,
                 surface: 0,
+                #[cfg(test)]
+                fail_replacements: 0,
             }),
             on_target_change: TargetListener::default(),
         }))
@@ -195,10 +207,15 @@ impl OffscreenSink {
                 drop(s);
                 self.on_target_change.notify();
             }
-            // The next show finds the device lost again and tries again.
             Err(e) => log::warn!("cannot replace the lost graphics device: {e}"),
         }
         result
+    }
+
+    /// Fails the next `n` replacements of a lost device.
+    #[cfg(test)]
+    pub(crate) fn fail_replacements(&self, n: u32) {
+        self.lock().fail_replacements = n;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -259,11 +276,6 @@ impl OffscreenSink {
         }
         self.draw(s, |renderer, rtv, _| renderer.draw_plan(plan, rtv, BLACK))
     }
-
-    /// Releases every GPU resource the sink's renderer holds (see [`Renderer::release_all`]).
-    pub fn release_all(&self) {
-        self.lock().renderer.release_all();
-    }
 }
 
 impl fc_playback::VideoSink for OffscreenSink {
@@ -271,30 +283,28 @@ impl fc_playback::VideoSink for OffscreenSink {
         Some(self.gpu().device)
     }
 
-    fn show(
-        &self,
-        frame: VideoFrame,
-        look: RenderLook,
-    ) -> Result<fc_playback::SinkPresent, String> {
-        self.draw(self.lock(), |renderer, rtv, size| {
-            let stats = renderer.draw(&frame, &look, rtv, size, Some(8), BLACK)?;
-            renderer.hold_until_drawn(&frame);
-            Ok(stats)
-        })
-        .map(|p| fc_playback::SinkPresent {
-            cpu_time: p.cpu_time,
-            zero_copy: p.render.zero_copy,
-            lock_wait: p.render.lock_wait,
-            submit: p.submit,
-        })
-        .map_err(|e| e.to_string())
+    fn target(&self, output: OutputEncoding) -> PlanTarget {
+        OffscreenSink::target(self, output)
     }
 
-    /// Clears the target and drops the views that keep decoder surfaces alive.
-    fn show_gap(&self) -> Result<fc_playback::SinkPresent, String> {
+    fn prepare_plan(&self, plan: &FramePlan<'_>) -> Result<(), SinkError> {
+        OffscreenSink::prepare_plan(self, plan).map_err(Into::into)
+    }
+
+    fn show_plan(&self, plan: &FramePlan<'_>) -> Result<SinkPresent, SinkError> {
+        Ok(OffscreenSink::show_plan(self, plan)?.into())
+    }
+
+    fn on_target_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.set_on_target_change(move || listener());
+    }
+
+    /// Clears the target and releases everything the renderer holds
+    /// ([`Renderer::release_all`]).
+    fn show_gap(&self) -> Result<SinkPresent, SinkError> {
         self.draw(self.lock(), |renderer, rtv, _| {
-            // The flush that follows also has D3D11 destroy the released views.
-            renderer.release_decoder_views();
+            // The flush that follows also has D3D11 destroy what was released.
+            renderer.release_all();
             // SAFETY: clearing our own target.
             unsafe {
                 let context = &renderer.device().context;
@@ -302,12 +312,8 @@ impl fc_playback::VideoSink for OffscreenSink {
             }
             Ok(RenderStats::default())
         })
-        .map(|p| fc_playback::SinkPresent {
-            cpu_time: p.cpu_time,
-            submit: p.submit,
-            ..Default::default()
-        })
-        .map_err(|e| e.to_string())
+        .map(Into::into)
+        .map_err(Into::into)
     }
 
     fn set_preview_quality(&self, quality: PreviewQuality, _redraw: bool) -> bool {
@@ -324,10 +330,6 @@ impl fc_playback::VideoSink for OffscreenSink {
         }
         true
     }
-
-    fn prepare(&self, frame: &VideoFrame) {
-        self.gpu().prepare_frame(frame);
-    }
 }
 
 #[cfg(test)]
@@ -338,7 +340,14 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
 
     use super::*;
-    use crate::testing::{cpu_frame, look, skipped, wait_until, warp};
+    use crate::testing::{skipped, solid, wait_until, warp};
+
+    /// Shows a solid color, bound for the target `sink` has now.
+    fn show(sink: &OffscreenSink) -> Result<PresentInfo, RenderError> {
+        solid(sink.target(OutputEncoding::Rec709), |plan| {
+            sink.show_plan(plan)
+        })
+    }
 
     #[test]
     fn a_lost_device_is_replaced_by_the_show_that_finds_it() {
@@ -346,23 +355,35 @@ mod tests {
         let sink = OffscreenSink::new(Arc::clone(&dev), (64, 48)).unwrap();
         let (tx, changes) = mpsc::channel();
         sink.set_on_target_change(move || tx.send(()).unwrap());
-        sink.show(cpu_frame(32), look()).unwrap();
+        show(&sink).unwrap();
         sink.set_preview_quality(PreviewQuality::Reduced, false);
-        sink.show(cpu_frame(32), look()).unwrap();
+        show(&sink).unwrap();
         assert_eq!(changes.try_iter().count(), 1, "the quality step");
 
         let before = sink.target(OutputEncoding::Rec709);
         dev.watch().pretend_lost(DXGI_ERROR_DEVICE_RESET);
-        let e = sink.show(cpu_frame(32), look()).unwrap_err();
-        assert!(e.contains("was reset"), "{e}");
+        let e = show(&sink).unwrap_err();
+        assert!(e.to_string().contains("was reset"), "{e}");
         assert_eq!(changes.try_iter().count(), 1, "bind again");
         let after = sink.target(OutputEncoding::Rec709);
         assert_ne!(after.device, before.device);
         assert_ne!(after.surface, before.surface);
         assert_eq!((after.width, after.height), (before.width, before.height));
         assert_eq!(VideoSink::device(&*sink).unwrap().lost(), None);
-        assert!(sink.show(cpu_frame(32), look()).is_ok());
+        assert!(show(&sink).is_ok());
         assert!(sink.show_gap().is_ok());
+    }
+
+    /// A closed timeline's LUTs and titles go with it, not only its frames.
+    #[test]
+    fn a_closed_timeline_leaves_nothing_on_the_device() {
+        let Some(dev) = warp() else { return };
+        let sink = OffscreenSink::new(dev, (64, 48)).unwrap();
+        let lut = Arc::new(fc_color::Lut3d::from_fn(2, |rgb| rgb).unwrap());
+        sink.lock().renderer.assets.lut(&lut).unwrap();
+        assert_eq!(sink.resources().luts, 1);
+        sink.show_gap().unwrap();
+        assert_eq!(sink.resources().luts, 0);
     }
 
     /// The same with a device Direct3D itself removes.
@@ -373,7 +394,7 @@ mod tests {
             Err(e) => return skipped(format_args!("a real removal: no D3D11On12 ({e})")),
         };
         let sink = OffscreenSink::new(Arc::clone(&dev), (64, 48)).unwrap();
-        sink.show(cpu_frame(32), look()).unwrap();
+        show(&sink).unwrap();
         assert_eq!(dev.lost(), None);
         let (tx, told) = mpsc::channel();
         dev.watch().on_loss(move |loss| tx.send(loss).unwrap());
@@ -387,13 +408,13 @@ mod tests {
         // Direct3D 11 may learn of it only from work it submits, some draws later.
         let mut failed = None;
         wait_until("a show that finds the device removed", || {
-            failed = sink.show(cpu_frame(32), look()).err();
+            failed = show(&sink).err();
             failed.is_some()
         });
         let e = failed.unwrap();
         let loss = dev.lost().expect("the reason of the removal");
-        assert_eq!(e, loss.to_string());
+        assert_eq!(e.to_string(), loss.to_string());
         assert_ne!(sink.target(OutputEncoding::Rec709).device, dev.id());
-        sink.show(cpu_frame(32), look()).unwrap();
+        show(&sink).unwrap();
     }
 }

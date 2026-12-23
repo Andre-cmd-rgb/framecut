@@ -228,11 +228,9 @@ pub struct ValueEdit {
 }
 
 impl ValueEdit {
-    /// Forgets a scrub: the project changed under it, which ends its preview. A grade's
-    /// preview is its own drag, which goes on.
+    /// Forgets a scrub: the project changed under it, which ends its preview.
     pub fn drop_scrub(&mut self) {
-        self.scrub
-            .take_if(|(key, _)| !matches!(key, ValueKey::Grade(_)));
+        self.scrub = None;
         self.keys.drop_held();
     }
 
@@ -392,7 +390,7 @@ impl Workspace {
                 if apply {
                     self.grade_drag_end(cx);
                 } else {
-                    self.grade.drag = None;
+                    self.cancel_grade_drag();
                 }
             }
             ValueKey::Level(_) => self.end_level(apply, cx),
@@ -706,15 +704,15 @@ mod tests {
             scrub: Some((key, ValueScrub::begin(PERCENT, 1.0, 0.0, false))),
             ..ValueEdit::default()
         };
-        for (key, stays) in [
-            (ValueKey::TitleSize(0), false),
-            (ValueKey::Level(LevelField::Gain), false),
-            (ValueKey::TransitionDuration(TransitionId(7)), false),
-            (ValueKey::Grade(GradeField::Exposure), true),
+        for key in [
+            ValueKey::TitleSize(0),
+            ValueKey::Level(LevelField::Gain),
+            ValueKey::TransitionDuration(TransitionId(7)),
+            ValueKey::Grade(GradeField::Exposure),
         ] {
             let mut values = scrub(key);
             values.drop_scrub();
-            assert_eq!(values.scrub.is_some(), stays, "{key:?}");
+            assert!(values.scrub.is_none(), "{key:?}");
         }
     }
 
