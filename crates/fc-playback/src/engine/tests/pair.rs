@@ -10,11 +10,23 @@ use super::*;
 type Halves = [Option<DrawnFrame>; 2];
 
 /// A viewer that can show two pictures side by side: each half is a [`Screen`] of its own.
-struct Split {
+pub(super) struct Split {
     single: Sink,
     half: Sink,
     pairs: Mutex<Vec<Halves>>,
     changed: Condvar,
+}
+
+impl Split {
+    /// Shows single pictures on `screen` and halves on `half`.
+    pub fn of(screen: Arc<Screen>, half: Arc<Screen>) -> Split {
+        Split {
+            single: Sink(screen),
+            half: Sink(half),
+            pairs: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
 }
 
 impl VideoSink for Split {

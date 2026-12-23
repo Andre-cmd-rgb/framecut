@@ -31,6 +31,7 @@ mod paced;
 mod pair;
 mod plans;
 mod quitting;
+mod together;
 mod waiting;
 
 const RATE: FrameRate = FrameRate::FPS_60;
