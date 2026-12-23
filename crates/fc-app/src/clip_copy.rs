@@ -29,7 +29,7 @@ use crate::selection::with_partners;
 use crate::timecode::rate_label;
 use crate::transitions::removed_text;
 use crate::ui::menu::{MenuItem, MenuRow};
-use crate::workspace::{ViewerMode, Workspace, one_step};
+use crate::workspace::{Workspace, one_step};
 
 /// Clips to paste.
 #[derive(Debug, Clone)]
@@ -389,7 +389,7 @@ impl Workspace {
             return;
         };
         self.commit_title_draft(cx);
-        let at = self.live_time(ViewerMode::Timeline);
+        let at = self.placing_time();
         let here = (&self.project, self.file.id(), self.sequence());
         let browser = self.rate_from_first(&[]);
         let rate = Rate {

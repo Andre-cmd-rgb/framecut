@@ -184,6 +184,7 @@ impl Workspace {
     fn scrub_to(&mut self, t: Time, cx: &mut Context<Self>) {
         let rate = self.rate();
         let t = snap_to_frame(t.max(Time::ZERO), rate, Rounding::Down).min(self.last_frame());
+        self.tl.at_end = None;
         if t != self.playhead {
             self.playhead = t;
             self.tl.pending_seek = Some(t);

@@ -108,6 +108,20 @@ pub(crate) fn placed_at(at: Time, rate: FrameRate, new_rate: Option<FrameRate>) 
     }
 }
 
+/// Where clips go with the playhead on `shown`. No frame starts at the end of the timeline, so
+/// a playhead sent there (`at_end`) shows the last one; clips placed one after another, or
+/// after going to the end, still don't replace it. Not if the end has moved since.
+fn placing_time(seq: &Sequence, shown: Time, at_end: Option<Time>) -> Time {
+    let rate = seq.frame_rate();
+    let end = rate.frame_at(seq.duration(), Rounding::Up);
+    let there = at_end.is_some_and(|t| rate.frame_at(t, Rounding::Up) == end);
+    if there && rate.frame_at(shown, Rounding::Down) == end - 1 {
+        rate.time_of_frame(end)
+    } else {
+        shown
+    }
+}
+
 /// The clip whose rate a timeline without shots takes when `placed` go on it: the first with a
 /// picture, else the first of all in the browser.
 fn sets_rate<'a>(placed: &'a [MediaItem], browser: &'a [MediaItem]) -> Option<&'a MediaItem> {
@@ -237,9 +251,13 @@ impl Workspace {
         self.place_media(Place::Overwrite(self.placing_time()), cx);
     }
 
-    /// The timeline frame clips are placed at: the one on screen, also while playing.
-    fn placing_time(&self) -> Time {
-        self.live_time(ViewerMode::Timeline)
+    /// The timeline frame clips are placed at: the one on screen, also while playing, or the
+    /// end if the playhead was sent there.
+    pub(crate) fn placing_time(&self) -> Time {
+        let shown = self.live_time(ViewerMode::Timeline);
+        let paused = self.timeline_rate.is_zero();
+        let at_end = self.tl.at_end.filter(|_| paused);
+        placing_time(self.sequence(), shown, at_end)
     }
 
     /// Whether the timeline takes the rate of the first shot placed on it.
@@ -368,6 +386,7 @@ impl Workspace {
         self.selection = TimelineSelection::clips_from(clips);
         if let Some(end) = end {
             self.seek_timeline(end, cx);
+            self.tl.at_end = Some(end);
             let width = f64::from(f32::from(self.tl.lanes.get().size.width));
             if width > 0.0 {
                 self.tl.scale.reveal(end, width);
@@ -504,6 +523,25 @@ mod tests {
         assert_eq!(from(std::slice::from_ref(&music)), Some(3));
         let alone = [music.clone(), gone];
         assert!(sets_rate(&[music], &alone).is_none());
+    }
+
+    #[test]
+    fn clips_placed_at_the_end_go_after_the_last_frame() {
+        let rate = FrameRate::FPS_24;
+        let p = crate::demo::demo().project;
+        let end = p.sequence(0).unwrap().duration();
+        let last = end - rate.frame_duration();
+        let at = |p: &Project, shown, at_end| placing_time(p.sequence(0).unwrap(), shown, at_end);
+        assert_eq!(at(&p, last, Some(end)), end);
+        // The engine hasn't answered yet, or the user moved there: what is shown counts.
+        assert_eq!(at(&p, end, Some(end)), end);
+        assert_eq!(at(&p, last, None), last);
+        let before = last - rate.frame_duration();
+        assert_eq!(at(&p, before, Some(end)), before);
+        // The end was somewhere else.
+        assert_eq!(at(&p, last, Some(last)), last);
+        let empty = crate::demo::empty();
+        assert_eq!(at(&empty, Time::ZERO, Some(Time::ZERO)), Time::ZERO);
     }
 
     fn reopened(p: &Project) -> Project {

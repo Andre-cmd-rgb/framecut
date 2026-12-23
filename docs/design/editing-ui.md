@@ -895,6 +895,9 @@ Add to the `commands!` table. Context `EDITOR` unless noted. Keys are GPUI keyst
 | `FadeInToPlayhead` / `FadeOutFromPlayhead` | `Clip: fade in to playhead` / `fade out from playhead` | |
 | `RemoveFades` / `ResetOpacity` / `ResetGain` | `Clip: remove fades` / `reset opacity` / `reset gain` | |
 | `ToggleWaveforms` | `Timeline: show waveforms (on / off)` | |
+| `CopyClips` / `CutClips` / `PasteClips` | `Copy clips` / `Cut clips (leave gap)` / `Paste clips at playhead` | `secondary-c` / `secondary-x` / `secondary-v` |
+| `PasteInsert` | `Paste clips at playhead and move later ones right` | `secondary-shift-v` |
+| `DuplicateClips` | `Duplicate clips` | `secondary-d` |
 | `CopyGrade` / `PasteGrade` | `Color: copy grade` / `paste grade` | `alt-c` / `alt-v` |
 | `ShowToolbox` | `Show toolbox` | |
 | `FocusTrackAbove` / `FocusTrackBelow` | `Focus track above` / `below` | `secondary-up` / `secondary-down` |
@@ -979,3 +982,16 @@ Code: `fc-app/src/grade_copy.rs`. `Alt+C` and `Alt+V`, as Resolve pastes attribu
 - Right-click on a clip or on a shot: **Copy grade**, **Paste grade**, **Reset grade**. A row that can do nothing is disabled and its tooltip says why.
 
 Copy: `Copied the grade of {Coast}` · `Pasted the grade of {Coast} onto {4 clips}` with `Undo` · `Reset the grade of {Market}`. When nothing changes, why: `{Market} already has this grade`, `{Market} has no grade to copy`, `Only video clips have a grade, not titles, colors or sound`, `{V1} is locked. Unlock to change its grades`. Clips on a locked track stay as they are while the others change, and the message ends with `; {V1} is locked and left as before`.
+
+### 13.2 Clips
+
+Code: `fc-app/src/clip_copy.rs`; the edit is `Edit::Paste` with a `Clipping` in `fc-timeline`.
+
+- **Copy** takes the selected clips, with linked selection on also their partners, and everything they carry: source range, speed, opacity, levels, fades, grade, title, the links among them and the transitions between two of them that meet. Also from a locked track. **Cut** then deletes them and leaves a gap; when that is refused, what was copied before stays.
+- **Paste** starts at the playhead over what is there, like `F10`; `Ctrl+Shift+V` pushes later clips right, like `F9`. The clips keep their distances, and what lies under the gaps between them stays. The playhead goes to the end of them, so pasting again continues there. After `End` a paste goes behind the last frame, not onto it; so do `F9` and `F10`.
+- **Tracks.** Each clip goes to the track it came from. If one of those is locked, all of its kind move together to the first tracks that are open, above before below, and sound follows its picture to the track of the same number if that is open. Tracks that don't exist are added. If every video or audio track is locked, the paste is refused.
+- **Duplicate** puts the selection right after itself on its own tracks, in place if there is room, else pushing later clips right. It leaves what was copied alone.
+- **Another project.** The clips play that project's own source where it is the same file: at the same path unless it is known to be another file, or with the same content. Other sources are added to the media browser as they were known and are read as when a project opens, so a missing one can be relinked. They stay after an undo, as imported ones do.
+- **Frame rate.** Shots pasted onto a timeline without any set its rate, unless the user chose one, as any first shot does. A timeline that keeps another rate refuses them, since their cuts lie between its frames. Titles, colors and sound move to its nearest frames.
+
+Copy: `Copied {Arrival}` · `Cut {3 clips}` · `Pasted {Arrival} over {Market}` · `Inserted {Arrival}` · `Pasted {Arrival} on V2 and A2, since V1 is locked` · `Pasted {2 clips} on new track V3` · `Duplicated {Arrival} and moved later clips right`, each edit with `Undo`. A picture and its sound count as one clip.

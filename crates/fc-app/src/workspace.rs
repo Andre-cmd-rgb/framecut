@@ -175,6 +175,9 @@ pub struct TimelineUi {
     pub pending_seek: Option<Time>,
     /// The last seek sent: engine positions for other frames are stale until it shows.
     pub seek_target: Option<Time>,
+    /// The timeline's end, when the playhead was last sent there: it shows the last frame, but
+    /// the next clip goes after it.
+    pub at_end: Option<Time>,
     /// What the playhead snaps to during a scrub, collected when it starts.
     pub scrub_targets: Vec<Time>,
     /// Scrolls while a scrub is held past the lanes' edge, by how far past.
@@ -584,6 +587,7 @@ impl Workspace {
                 cache: LaneCache::default(),
                 pending_seek: None,
                 seek_target: None,
+                at_end: None,
                 scrub_targets: Vec::new(),
                 autoscroll: None,
                 autoscroll_over: 0.0,
@@ -1245,6 +1249,7 @@ impl Workspace {
         let rate = self.rate();
         let t = snap_to_frame(time.max(Time::ZERO), rate, Rounding::Down);
         self.playhead = t;
+        self.tl.at_end = None;
         self.tl.pending_seek = Some(t);
         cx.notify();
     }
@@ -1584,6 +1589,7 @@ impl Workspace {
         let rate = self.viewer_rate();
         let last = rate.time_of_frame((rate.frame_at(end, Rounding::Up) - 1).max(0));
         self.seek_viewer(last, cx);
+        self.tl.at_end = Some(end);
     }
 
     pub fn mark_in(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1902,6 +1908,7 @@ impl Workspace {
         self.tl.edit.reset();
         self.tl.pending_seek = None;
         self.tl.seek_target = None;
+        self.tl.at_end = None;
         self.source_seek = None;
         self.source_seek_target = None;
         self.grade = GradeEditor::default();
