@@ -1652,12 +1652,11 @@ impl Workspace {
         let at = self.live_time(ViewerMode::Timeline);
         let seq = self.sequence();
         let inside = |c: &Clip| c.timeline_start < at && at < c.timeline_end();
-        let selected: Vec<ClipId> = self
-            .selection
-            .clips()
-            .iter()
-            .copied()
-            .filter(|id| seq.clip(*id).is_some_and(inside))
+        let selected: Vec<ClipId> = seq
+            .clips_of(self.selection.clips())
+            .into_iter()
+            .filter(|(_, c)| inside(c))
+            .map(|(_, c)| c.id)
             .collect();
         let targets = if selected.is_empty() {
             let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();

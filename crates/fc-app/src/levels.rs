@@ -6,11 +6,11 @@
 //! or its gain.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use fc_core::{ClipId, FrameRate, Rational, Rounding, Time, TrackId};
-use fc_timeline::{Clip, Edge, Edit, Gain, Opacity, Sequence, Track, TrackKind};
+use fc_timeline::{Clip, Edge, Edit, Gain, LinkGroup, Opacity, Sequence, Track, TrackKind};
 use gpui::{Bounds, Context, Pixels, Window};
 
 use crate::timecode::{copy_time, nominal_fps};
@@ -202,19 +202,32 @@ fn time_to_frames(time: Time, rate: FrameRate) -> f64 {
 /// The clips of `selected` a field acts on. Sound fields also reach the sound linked to a
 /// selected picture, so selecting a shot is enough to set its level.
 pub fn targets(seq: &Sequence, selected: &[ClipId], kind: TrackKind) -> Vec<ClipId> {
-    let on_kind = |id: ClipId| seq.track_of(id).is_some_and(|t| t.kind() == kind);
+    let selected = seq.clips_of(selected);
+    // The groups of selected pictures, and the sound in them.
+    let mut groups: Vec<(LinkGroup, Vec<ClipId>)> = selected
+        .iter()
+        .filter(|(t, _)| kind == TrackKind::Audio && t.kind() != kind)
+        .filter_map(|(_, c)| Some((c.link?, Vec::new())))
+        .collect();
+    groups.sort_unstable_by_key(|(group, _)| *group);
+    groups.dedup_by_key(|(group, _)| *group);
+    let place = |groups: &[(LinkGroup, Vec<ClipId>)], link: Option<LinkGroup>| {
+        groups.binary_search_by_key(&link?, |(g, _)| *g).ok()
+    };
+    if !groups.is_empty() {
+        for c in seq.tracks_of(kind).flat_map(|t| t.clips()) {
+            if let Some(i) = place(&groups, c.link) {
+                groups[i].1.push(c.id);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
     let mut out: Vec<ClipId> = Vec::new();
-    for &id in selected {
-        if on_kind(id) {
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        } else if kind == TrackKind::Audio {
-            for partner in seq.linked(id) {
-                if on_kind(partner) && !out.contains(&partner) {
-                    out.push(partner);
-                }
-            }
+    for (track, clip) in selected {
+        if track.kind() == kind {
+            out.extend(seen.insert(clip.id).then_some(clip.id));
+        } else if let Some(i) = place(&groups, clip.link) {
+            out.extend(groups[i].1.iter().filter(|id| seen.insert(**id)));
         }
     }
     out
@@ -383,23 +396,23 @@ fn transition_at(track: &Track, clip: ClipId, edge: Edge) -> bool {
     }
 }
 
-/// The clips of `targets` that `field` changes: not those whose edge has a transition, unless
-/// all have one.
-fn acting<'a>(
-    seq: &'a Sequence,
-    targets: &[ClipId],
-    field: LevelField,
-) -> Vec<(&'a Track, &'a Clip)> {
-    targets
+/// Those of `clips` that `field` changes: not one whose edge has a transition.
+fn acting<'a>(clips: &[(&'a Track, &'a Clip)], field: LevelField) -> Vec<&'a Clip> {
+    let acts = |t: &Track, c: &Clip| !field.edge().is_some_and(|e| transition_at(t, c.id, e));
+    clips
         .iter()
-        .filter_map(|&id| Some((seq.track_of(id)?, seq.clip(id)?)))
-        .filter(|(t, c)| !field.edge().is_some_and(|e| transition_at(t, c.id, e)))
+        .filter(|(t, c)| acts(t, c))
+        .map(|(_, c)| *c)
         .collect()
 }
 
 /// `field` over `targets`, or `None` when there is no such clip.
 pub fn level(seq: &Sequence, targets: &[ClipId], field: LevelField) -> Option<Level> {
-    seq.clip(*targets.first()?)?;
+    let targeted = seq.clips_of(targets);
+    let first = targeted.first().map(|(_, c)| c.id);
+    if first.is_none() || first != targets.first().copied() {
+        return None;
+    }
     let rate = seq.frame_rate();
     let spec = |default: f64, min: f64, max: f64, fine: f64| ValueSpec {
         default,
@@ -417,19 +430,18 @@ pub fn level(seq: &Sequence, targets: &[ClipId], field: LevelField) -> Option<Le
             blocked: Some(why),
         })
     };
-    let clips = acting(seq, targets, field);
+    let clips = acting(&targeted, field);
     if clips.is_empty() {
         return blocked_with(Blocked::Transition);
     }
-    let locked = targets
+    let locked = targeted
         .iter()
-        .filter_map(|id| seq.track_of(*id))
-        .find(|t| t.flags().locked)
-        .map(|t| Blocked::Locked(t.id()));
+        .find(|(t, _)| t.flags().locked)
+        .map(|(t, _)| Blocked::Locked(t.id()));
 
     // Every clip's value, its neutral, and the most it can have.
     let mut values: Vec<(f64, f64, f64)> = Vec::with_capacity(clips.len());
-    for (_, c) in &clips {
+    for c in clips {
         values.push(match field.edge() {
             None if field == LevelField::Opacity => (percent(c.opacity().value), 100.0, 100.0),
             None => (c.gain().db, 0.0, Gain::MAX_DB),
@@ -480,9 +492,9 @@ pub fn set_level(
     value: f64,
 ) -> Option<Edit> {
     let rate = seq.frame_rate();
-    let edits = acting(seq, targets, field)
+    let edits = acting(&seq.clips_of(targets), field)
         .into_iter()
-        .filter_map(|(_, c)| match field.edge() {
+        .filter_map(|c| match field.edge() {
             None if field == LevelField::Opacity => {
                 with_opacity(c, (value / 100.0).clamp(0.0, 1.0))
             }
@@ -500,9 +512,10 @@ pub fn set_level(
 
 /// Puts `fields` of `targets` back to what a new clip has, as one undo step.
 pub fn reset_levels(seq: &Sequence, targets: &[ClipId], fields: &[LevelField]) -> Option<Edit> {
-    let clips = targets.iter().filter_map(|id| seq.clip(*id));
-    let edits = clips
-        .flat_map(|c| {
+    let edits = seq
+        .clips_of(targets)
+        .into_iter()
+        .flat_map(|(_, c)| {
             let mut edits = Vec::new();
             // Opacity and its fades are one operation: written together.
             let mut opacity = c.opacity();
@@ -544,10 +557,10 @@ pub fn reset_levels(seq: &Sequence, targets: &[ClipId], fields: &[LevelField]) -
 
 /// Raises (or lowers) the gain of each of `targets` by `db`, keeping their differences.
 pub fn nudge_gain(seq: &Sequence, targets: &[ClipId], db: f64) -> Option<Edit> {
-    let edits = targets
-        .iter()
-        .filter_map(|id| seq.clip(*id))
-        .filter_map(|c| {
+    let edits = seq
+        .clips_of(targets)
+        .into_iter()
+        .filter_map(|(_, c)| {
             let next = ((c.gain().db + db) * 1e6).round() / 1e6;
             with_gain(c, next.clamp(GAIN_MIN, Gain::MAX_DB))
         })
@@ -559,9 +572,9 @@ pub fn nudge_gain(seq: &Sequence, targets: &[ClipId], db: f64) -> Option<Edit> {
 /// way where the two would overlap. Clips `at` is not inside, and edges with a transition,
 /// are left alone.
 pub fn fade_to(seq: &Sequence, clips: &[ClipId], edge: Edge, at: Time) -> Option<Edit> {
-    let edits = clips
-        .iter()
-        .filter_map(|&id| Some((seq.track_of(id)?, seq.clip(id)?)))
+    let edits = seq
+        .clips_of(clips)
+        .into_iter()
         .filter(|(t, c)| {
             c.timeline_start < at && at < c.timeline_end() && !transition_at(t, c.id, edge)
         })
@@ -579,9 +592,9 @@ pub fn fade_to(seq: &Sequence, clips: &[ClipId], edge: Edge, at: Time) -> Option
 
 /// Takes away both fades of each of `clips`.
 pub fn remove_fades(seq: &Sequence, clips: &[ClipId]) -> Option<Edit> {
-    let edits = clips
-        .iter()
-        .filter_map(|&id| Some((seq.track_of(id)?, seq.clip(id)?)))
+    let edits = seq
+        .clips_of(clips)
+        .into_iter()
         .filter(|(t, c)| fades(c, t.kind()).is_some_and(|f| f != (Time::ZERO, Time::ZERO)))
         .filter_map(|(t, c)| set_fades(c, t.kind(), Time::ZERO, Time::ZERO))
         .collect();
@@ -809,10 +822,10 @@ impl Workspace {
         let at = self.live_time(ViewerMode::Timeline);
         let clips = self.selection.clips();
         let seq = self.sequence();
-        let inside = clips
-            .iter()
-            .filter_map(|id| seq.clip(*id))
-            .any(|c| c.timeline_start < at && at < c.timeline_end());
+        let inside = seq
+            .clips_of(clips)
+            .into_iter()
+            .any(|(_, c)| c.timeline_start < at && at < c.timeline_end());
         if !inside {
             self.show_message(
                 "Select a clip and put the playhead inside it to fade it there",
@@ -928,6 +941,9 @@ mod tests {
         // Never the other way: a selected sound has no opacity.
         assert_eq!(targets(seq, &[a1], TrackKind::Video), []);
         assert_eq!(targets(seq, &[a1, v2], TrackKind::Video), [v2]);
+        // In the order they were selected, each once, and none that is gone.
+        assert_eq!(targets(seq, &[v2, v1, a2], TrackKind::Audio), [a2, a1]);
+        assert_eq!(targets(seq, &[ClipId(999), a2], TrackKind::Audio), [a2]);
     }
 
     /// Several clips change together in one undo step, and different values say so.

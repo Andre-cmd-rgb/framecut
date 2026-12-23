@@ -388,6 +388,33 @@ impl Sequence {
         self.tracks().find(|t| t.clips.iter().any(|c| c.id == id))
     }
 
+    /// The clips `ids` with their tracks, in that order, without those that don't exist. One
+    /// pass over the timeline however many there are: for more than a few, looking each up with
+    /// [`Sequence::clip`] would read the whole timeline for every one.
+    pub fn clips_of(&self, ids: &[ClipId]) -> Vec<(&Track, &Clip)> {
+        let mut wanted: Vec<(ClipId, Option<(&Track, &Clip)>)> =
+            ids.iter().map(|id| (*id, None)).collect();
+        wanted.sort_unstable_by_key(|(id, _)| *id);
+        wanted.dedup_by_key(|(id, _)| *id);
+        let mut left = wanted.len();
+        for track in self.tracks() {
+            for clip in &track.clips {
+                if left == 0 {
+                    break;
+                }
+                if let Ok(i) = wanted.binary_search_by_key(&clip.id, |(id, _)| *id) {
+                    wanted[i].1 = Some((track, clip));
+                    left -= 1;
+                }
+            }
+        }
+        let found = |id: &ClipId| {
+            let i = wanted.binary_search_by_key(id, |(id, _)| *id).ok()?;
+            wanted[i].1
+        };
+        ids.iter().filter_map(found).collect()
+    }
+
     pub fn transition(&self, id: TransitionId) -> Option<&Transition> {
         self.tracks()
             .flat_map(|t| &t.transitions)

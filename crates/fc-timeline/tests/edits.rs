@@ -92,6 +92,33 @@ fn insert_splits_and_ripples() {
 }
 
 #[test]
+fn clips_are_found_together_as_one_by_one() {
+    let mut fx = fx();
+    for i in 0..5 {
+        fx.append_av(i, 2);
+    }
+    let seq = fx.seq();
+    let all: Vec<ClipId> = seq.tracks().flat_map(|t| t.clips()).map(|c| c.id).collect();
+    let gone = ClipId(9999);
+    let backwards: Vec<ClipId> = all.iter().rev().copied().collect();
+    for ids in [
+        &[][..],
+        &[gone],
+        &all[3..4],
+        &all,
+        &backwards,
+        &[all[7], gone, all[0], all[7]],
+    ] {
+        let one_by_one = ids
+            .iter()
+            .filter_map(|id| Some((seq.track_of(*id)?.id(), seq.clip(*id)?.id)));
+        let together = seq.clips_of(ids);
+        let together = together.iter().map(|(t, c)| (t.id(), c.id));
+        assert!(together.eq(one_by_one), "{ids:?}");
+    }
+}
+
+#[test]
 fn insert_moves_linked_sound_but_not_unlinked_music() {
     let mut fx = fx();
     let (v, a) = fx.append_av(0, 4);
