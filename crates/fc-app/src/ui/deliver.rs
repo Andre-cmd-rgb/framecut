@@ -15,9 +15,9 @@ use crate::export_queue::size_label;
 use crate::icons::Icon;
 use crate::theme::{Theme, mono_font};
 use crate::timecode::{out_timecode, rate_label, timecode};
-use crate::ui::focus::Control;
+use crate::ui::focus::{self, Control, Scrolls, show_focused_next};
 use crate::ui::{
-    TEXT, TEXT_SMALL, TEXT_XS, accent_text_button, action_tooltip, button, header_note,
+    TEXT, TEXT_SMALL, TEXT_XS, accent_text_button, action_tooltip, button, checkbox, header_note,
     header_title, icon, panel_header, primary_button, segment, segmented, tooltip,
 };
 use crate::workspace::Workspace;
@@ -27,8 +27,9 @@ actions!(
     [PresetUp, PresetDown, RowUp, RowDown, RowRun, RowRemove]
 );
 
-/// Key contexts of the preset list and the queue, deeper than `Editor`: while one has the
-/// keyboard its keys go to it, and every other key still to the editor.
+/// Key contexts of the preset list and the queue, besides that of a control: while one has the
+/// keyboard its keys go to it, and every other key still to the editor. Each is one stop for
+/// Tab, on its current row: arrows move to another.
 pub const PRESETS: &str = "ExportPresets";
 pub const QUEUE: &str = "ExportQueue";
 
@@ -180,6 +181,7 @@ fn blocked(d: Stateful<Div>, why: Option<&str>, tip: &str, keys: Option<String>)
         Some(why) => d
             .opacity(0.45)
             .cursor_default()
+            .aria_description(why.to_string())
             .tooltip(tooltip(why.to_string(), None)),
         None => d.tooltip(tooltip(tip.to_string(), keys)),
     }
@@ -236,6 +238,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .scrolls_to_controls(&self.deliver.scroll)
                     .child(
                         section(theme)
                             .child(section_title("PRESET", theme))
@@ -290,8 +293,22 @@ impl Workspace {
                 },
             };
             let hover = theme.hover;
+            let name = match badge.as_str() {
+                "" => preset.label().to_string(),
+                badge => format!("{}, {badge}", preset.label()),
+            };
             div()
                 .id(("preset", i))
+                .map(|d| {
+                    if active {
+                        d.control(Role::RadioButton, name, theme.accent_text)
+                            .key_context(format!("{} {PRESETS}", focus::CONTEXT).as_str())
+                            .track_focus(&self.deliver.preset_focus)
+                    } else {
+                        d.role(Role::RadioButton).aria_label(name)
+                    }
+                })
+                .aria_toggled(Toggled::from(active))
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -374,14 +391,21 @@ impl Workspace {
         });
         div()
             .id("presets")
-            .key_context(PRESETS)
-            .track_focus(&self.deliver.preset_focus)
-            .on_action(cx.listener(|this, _: &PresetUp, _, cx| this.step_export_preset(false, cx)))
-            .on_action(cx.listener(|this, _: &PresetDown, _, cx| this.step_export_preset(true, cx)))
-            // After the editor took the keyboard for itself on this click.
+            .role(Role::RadioGroup)
+            .aria_label("Preset")
+            .on_action(cx.listener(|this, _: &PresetUp, window, cx| {
+                this.step_export_preset(false, cx);
+                show_focused_next(window);
+            }))
+            .on_action(cx.listener(|this, _: &PresetDown, window, cx| {
+                this.step_export_preset(true, cx);
+                show_focused_next(window);
+            }))
+            // After the editor took the keyboard for itself on this click, and not again.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
                     window.focus(&this.deliver.preset_focus, cx);
                     cx.notify();
                 }),
@@ -528,7 +552,6 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let there = self.deliver.checked.as_ref().and_then(|c| c.there.clone());
         let replace = self.deliver.replace.is_some();
-        let accent = theme.accent;
         div()
             .flex()
             .flex_col()
@@ -568,33 +591,11 @@ impl Workspace {
             }))
             .when_some(there, |d, there| {
                 d.child(
-                    div()
-                        .id("replace-file")
-                        .control(Role::CheckBox, "Replace it instead", theme.accent_text)
-                        .aria_toggled(Toggled::from(replace))
-                        // Room for the focus ring, with the box in line with the text above.
+                    // Room for the focus ring, with the box in line with the text above.
+                    checkbox("replace-file", "Replace it instead", replace, theme)
                         .mx(px(-4.))
                         .px_1()
-                        .rounded(px(3.))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .size(px(13.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.))
-                                .border_1()
-                                .border_color(if replace { accent } else { theme.text_dim })
-                                .when(replace, |d| {
-                                    d.bg(accent).child(icon(Icon::Check, 10., theme.on_accent))
-                                }),
-                        )
-                        .child("Replace it instead")
+                        .h(px(24.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let ticked = this.deliver.replace.is_none();
                             this.deliver.replace = ticked.then(|| there.clone());
@@ -817,6 +818,30 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Action;
+
+    #[test]
+    fn the_lists_have_their_keys_to_themselves() {
+        use crate::ui::focus::LeaveControl;
+        use crate::ui::focus::keymap::does;
+        let presets = format!("{} {PRESETS}", focus::CONTEXT);
+        let presets = ["Workspace", "Editor", &presets];
+        assert_eq!(does("up", &presets), Some(PresetUp.name()));
+        assert_eq!(does("down", &presets), Some(PresetDown.name()));
+        let row = format!("{} {QUEUE}", focus::CONTEXT);
+        let row = ["Workspace", "Editor", &row];
+        assert_eq!(does("enter", &row), Some(RowRun.name()));
+        assert_eq!(does("delete", &row), Some(RowRemove.name()));
+        for contexts in [&presets, &row] {
+            assert_eq!(does("space", contexts), None);
+            assert_eq!(does("escape", contexts), Some(LeaveControl.name()));
+        }
+        // A button of the row is pressed itself; the rest is about its row, never a clip.
+        let button = [row[0], row[1], row[2], focus::CONTEXT];
+        assert_eq!(does("enter", &button), None);
+        assert_eq!(does("delete", &button), Some(RowRemove.name()));
+        assert_eq!(does("up", &button), Some(RowUp.name()));
+    }
 
     fn checked() -> Checked {
         Checked {

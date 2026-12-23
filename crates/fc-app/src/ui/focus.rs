@@ -89,6 +89,11 @@ pub fn show_focused(window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(ShowControl::default()), cx);
 }
 
+/// The same after a change to what has the keyboard, once that is drawn.
+pub fn show_focused_next(window: &Window) {
+    window.on_next_frame(|window, _| window.on_next_frame(show_focused));
+}
+
 /// How far a panel showing `view` (start and length) moves its content so that `item` is in
 /// it, as little as that takes. An item too long for it shows its start.
 fn reveal(view: (f32, f32), item: (f32, f32)) -> f32 {
@@ -369,6 +374,7 @@ pub(super) mod keymap {
         ));
         bindings.extend(key_bindings());
         bindings.extend(crate::ui::value_keys::key_bindings());
+        bindings.extend(crate::ui::deliver::key_bindings());
         let stack: Vec<KeyContext> = contexts
             .iter()
             .map(|c| KeyContext::parse(c).unwrap())

@@ -30,7 +30,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, PathPromptOptions, PromptLevel,
-    Subscription, Task, Window,
+    ScrollHandle, Subscription, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,7 @@ use crate::media::Marks;
 use crate::media_problems::ProblemKind;
 use crate::notice::Notice;
 use crate::project_commands::Then;
+use crate::ui::focus::show_focused_next;
 use crate::ui::text_input::{TextInput, TextInputEvent, TextModel};
 use crate::workspace::{Page, Workspace};
 
@@ -286,6 +287,8 @@ pub struct Deliver {
     pub row: Option<JobId>,
     pub queue_focus: FocusHandle,
     pub preset_focus: FocusHandle,
+    /// The page's settings and queue.
+    pub scroll: ScrollHandle,
 }
 
 /// The export that runs.
@@ -343,6 +346,7 @@ impl Deliver {
             row: None,
             queue_focus: cx.focus_handle().tab_stop(true),
             preset_focus: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -527,7 +531,7 @@ impl Workspace {
         }
         let field = cx.new(|cx| {
             let model = TextModel::new(name, false).with_filter(export_checks::allowed_in_name);
-            TextInput::new(model, window, cx)
+            TextInput::new(model, window, cx).named("File name")
         });
         let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
             match event {
@@ -1135,37 +1139,53 @@ impl Workspace {
             .or_else(|| jobs.first().map(|j| j.id))
     }
 
-    /// `↑` and `↓` in the queue.
-    pub fn step_export_row(&mut self, down: bool, cx: &mut Context<Self>) {
+    /// Gives the keyboard to the queue's row `id`.
+    pub fn focus_export_row(
+        &mut self,
+        id: Option<JobId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deliver.row = id;
+        window.focus(&self.deliver.queue_focus, cx);
+        show_focused_next(window);
+        cx.notify();
+    }
+
+    /// `↑` and `↓` on the row `id` of the queue.
+    pub fn step_export_row(
+        &mut self,
+        id: JobId,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let jobs = self.deliver.queue.jobs();
-        let at = self
-            .export_row()
-            .and_then(|id| jobs.iter().position(|j| j.id == id))
-            .unwrap_or_default();
+        let at = jobs.iter().position(|j| j.id == id).unwrap_or_default();
         let next = if down {
             (at + 1).min(jobs.len().saturating_sub(1))
         } else {
             at.saturating_sub(1)
         };
-        self.deliver.row = jobs.get(next).map(|j| j.id);
-        cx.notify();
+        let next = jobs.get(next).map(|j| j.id);
+        self.focus_export_row(next, window, cx);
     }
 
-    /// `Enter` on a row: its first button. `Del`: Remove, or Cancel while it runs.
-    pub fn export_row_key(&mut self, remove: bool, cx: &mut Context<Self>) {
-        let Some(job) = self.export_row().and_then(|id| self.deliver.queue.get(id)) else {
+    /// `Enter` on the row `id`: its first button. `Del`: Remove, or Cancel while it runs.
+    pub fn export_row_key(
+        &mut self,
+        id: JobId,
+        remove: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.deliver.queue.get(id) else {
             return;
         };
-        let actions = job.state.actions();
-        let action = if remove {
-            actions
-                .iter()
-                .find(|a| matches!(a, RowAction::Remove | RowAction::Cancel))
-        } else {
-            actions.first()
-        };
-        let id = job.id;
-        if let Some(&action) = action {
+        let action = job.state.key_action(remove);
+        // From one of its buttons too, which may go with what the key does.
+        self.focus_export_row(Some(id), window, cx);
+        if let Some(action) = action {
             self.export_action(id, action, cx);
         }
     }
