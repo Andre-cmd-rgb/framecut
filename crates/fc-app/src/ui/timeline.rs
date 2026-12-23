@@ -464,7 +464,10 @@ impl Workspace {
         };
         // The name keeps its place while a fade is dragged.
         let handle = fades(&clip.extras).and_then(|f| f.first_handle());
-        let decor = ClipDecor::new(extras, b.width, theme).clear_of(handle.map(|x| x - b.left));
+        let offline = !clip.generator && offline.contains(&clip.media);
+        let decor = ClipDecor::new(extras, b.width, theme)
+            .offline(offline)
+            .clear_of(handle.map(|x| x - b.left));
         let fades = fades(extras);
         let (left, right) = (b.left + 1.0, b.left + b.width - 1.0);
         let wave = extras.sound.and_then(|sound| {
@@ -477,7 +480,6 @@ impl Workspace {
                 theme,
             )
         });
-        let offline = !clip.generator && offline.contains(&clip.media);
         let color = clip_color(kind, clip.generator, offline, selected, theme);
         let bounds = Bounds::new(
             point(px(b.left), px(top + 3.0)),
