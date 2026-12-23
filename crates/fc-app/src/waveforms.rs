@@ -29,6 +29,9 @@ use crate::workspace::Workspace;
 
 /// A zoom draws the waveforms it has, stretched, until this long after its last step.
 const ZOOM_SETTLE: Duration = Duration::from_millis(120);
+/// Waveforms that finish one after another are drawn together: the first at once, the next ones
+/// after this long, which doubles to the longer one while they keep coming.
+const TOGETHER: (Duration, Duration) = (Duration::from_millis(50), Duration::from_millis(400));
 /// Bytes of finished waveforms kept in memory; what is on screen stays, whatever it takes.
 /// An hour of stereo takes about 11 MB.
 const MEMORY: usize = 64 << 20;
@@ -478,14 +481,11 @@ fn forward(from: Receiver<WaveformEvent>, to: UnboundedSender<WaveformEvent>) {
     }
 }
 
-fn listen(mut events: UnboundedReceiver<WaveformEvent>, cx: &mut Context<Workspace>) -> Task<()> {
+fn listen(events: UnboundedReceiver<WaveformEvent>, cx: &mut Context<Workspace>) -> Task<()> {
     cx.spawn(async move |this, cx| {
-        while let Some(event) = events.next().await {
-            let mut batch = vec![event];
-            while let Ok(next) = events.try_recv() {
-                batch.push(next);
-            }
-            let applied = this.update(cx, |this, cx| {
+        let executor = cx.background_executor().clone();
+        let apply = |batch: Vec<WaveformEvent>| {
+            this.update(cx, |this, cx| {
                 let mut changed = false;
                 for event in batch {
                     changed |= this.waves.jobs.apply(event);
@@ -494,12 +494,41 @@ fn listen(mut events: UnboundedReceiver<WaveformEvent>, cx: &mut Context<Workspa
                     this.waves.rev += 1;
                     cx.notify();
                 }
-            });
-            if applied.is_err() {
-                break;
+                changed
+            })
+            .ok()
+        };
+        in_batches(events, apply, |pause| executor.timer(pause)).await;
+    })
+}
+
+/// Hands `events` on in batches, a few a second at most while they redraw the lanes (see
+/// [`TOGETHER`]). `apply` says whether they do, or `None` to stop (the UI is gone). Waits for
+/// nothing once no more come.
+async fn in_batches<E, F: Future<Output = ()>>(
+    mut events: UnboundedReceiver<E>,
+    mut apply: impl FnMut(Vec<E>) -> Option<bool>,
+    mut wait: impl FnMut(Duration) -> F,
+) {
+    let mut pause = TOGETHER.0;
+    let mut next = events.next().await;
+    while let Some(event) = next {
+        let mut batch = vec![event];
+        while let Ok(event) = events.try_recv() {
+            batch.push(event);
+        }
+        let Some(redrawn) = apply(batch) else { break };
+        if redrawn {
+            wait(pause).await;
+            if let Ok(event) = events.try_recv() {
+                pause = (pause * 2).min(TOGETHER.1);
+                next = Some(event);
+                continue;
             }
         }
-    })
+        pause = TOGETHER.0;
+        next = events.next().await;
+    }
 }
 
 impl Workspace {
@@ -842,6 +871,44 @@ mod tests {
         assert!(!f.jobs.apply(progress(None)), "of unknown length");
         f.finish();
         assert!(f.ready(0).is_some());
+    }
+
+    /// A project opened with everything in view: its sound arrives file by file.
+    #[test]
+    fn waveforms_that_arrive_in_a_row_are_drawn_together() {
+        let (tx, rx) = unbounded();
+        let batches = RefCell::new(Vec::new());
+        let pauses = RefCell::new(Vec::new());
+        // One every 25 ms for two seconds, then one on its own.
+        let sent = std::cell::Cell::new(1);
+        tx.unbounded_send(0).unwrap();
+        let wait = |pause: Duration| {
+            pauses.borrow_mut().push(pause.as_millis());
+            for _ in 0..pause.as_millis() / 25 {
+                if sent.get() < 80 {
+                    tx.unbounded_send(sent.get()).unwrap();
+                    sent.set(sent.get() + 1);
+                }
+            }
+            std::future::ready(())
+        };
+        let apply = |batch: Vec<i32>| {
+            batches.borrow_mut().push(batch.len());
+            Some(true)
+        };
+        let mut events = std::pin::pin!(in_batches(rx, apply, wait));
+        let mut poll = || {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            events.as_mut().poll(&mut cx).is_ready()
+        };
+        assert!(!poll(), "waiting for the next");
+        assert_eq!(*batches.borrow(), [1, 2, 4, 8, 16, 16, 16, 16, 1]);
+        assert_eq!(pauses.borrow()[..5], [50, 100, 200, 400, 400]);
+        // One that comes later is drawn at once again.
+        tx.unbounded_send(80).unwrap();
+        assert!(!poll());
+        assert_eq!(batches.borrow().len(), 10);
+        assert_eq!(pauses.borrow().last(), Some(&50));
     }
 
     #[test]
