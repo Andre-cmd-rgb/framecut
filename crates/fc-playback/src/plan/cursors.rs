@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fc_core::{ClipId, FrameRate, Time};
+use fc_core::{ClipId, FrameRate, Rational, Time};
 use fc_media::{
     DecodeControl, DecodePreferences, FrameData, MediaError, ProviderRegistry, VideoFrame,
     VideoSessionInfo,
@@ -205,10 +205,13 @@ pub struct RunCursor {
     key: Option<(Time, FrameLease, PictureKey)>,
     /// Keyframes alone don't work with this file.
     no_keyframes: bool,
-    /// The size of its pictures and how long one shows, once some were decoded. Another file
-    /// it is switched to has the same format.
+    /// The size of its pictures, once some were decoded. Another file it is switched to has
+    /// the same format.
     size: Option<(u32, u32)>,
+    /// How long one of its pictures shows on average, as far as that is known.
     interval: Option<Time>,
+    /// The last decoding was cancelled on the way: the next goes on from somewhere in between.
+    cut_short: bool,
     /// Seeks and frames returned since the session opened, from the cursor's stats.
     seeks: u32,
     decoded: u32,
@@ -233,6 +236,7 @@ impl RunCursor {
             no_keyframes: false,
             size: None,
             interval: None,
+            cut_short: false,
             seeks: 0,
             decoded: 0,
         }
@@ -246,12 +250,34 @@ impl RunCursor {
         control: &DecodeControl,
         passed: &mut dyn FnMut(VideoFrame, Time, &Arc<VideoSessionInfo>),
     ) -> (Result<Option<VideoFrame>, MediaError>, CursorStats) {
+        let read_to = self.cursor.ahead(t).and(self.cursor.read_to());
         let result = self.cursor.frame_at_with(t, control, passed);
+        let stats = self.take_stats();
+        let resumed = std::mem::replace(&mut self.cut_short, result.is_err());
         if let Ok(Some(frame)) = &result {
             self.size = Some((frame.width, frame.height));
-            self.interval = self.cursor.interval().or(self.interval);
+            if !resumed && let Some(interval) = self.average(read_to, frame.pts, stats.frames) {
+                self.interval = Some(interval);
+            }
+            self.interval = self.interval.or(self.cursor.interval());
         }
-        (result, self.take_stats())
+        (result, stats)
+    }
+
+    /// How long a picture shows on average, of the `frames` just decoded: those after `read_to`,
+    /// or without it those from the keyframe before `pts` on. The last one alone may show for
+    /// seconds in a screen recording.
+    fn average(&self, read_to: Option<Time>, pts: Time, frames: u32) -> Option<Time> {
+        let (from, frames) = match read_to {
+            Some(read_to) => (read_to, frames),
+            None => {
+                let keyframe = self.cursor.keyframes_around(pts)?.before?;
+                (keyframe, frames.checked_sub(1)?)
+            }
+        };
+        let time = self.cursor.read_to()?.checked_sub(from).ok()?;
+        let each = Rational::try_new(1, frames.into()).ok()?;
+        time.checked_scale(each).ok().filter(|t| *t > Time::ZERO)
     }
 
     fn take_stats(&mut self) -> CursorStats {
@@ -364,6 +390,7 @@ impl RunCursor {
         }
         self.source = source;
         self.no_keyframes = false;
+        self.interval = None;
         self.forget();
         Ok(true)
     }

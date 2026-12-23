@@ -113,6 +113,7 @@ impl RunCursor {
             return Err(PictureError::Full);
         }
         let result = self.cursor.keyframe_with(at, control);
+        self.cut_short = false;
         report.add(self.take_stats());
         let frame = match result {
             Ok(Some(frame)) => frame,
@@ -431,4 +432,116 @@ fn picture_of<'a>(
 
 fn apart(a: Time, b: Time) -> Time {
     if a > b { a - b } else { b - a }
+}
+
+#[cfg(test)]
+mod tests {
+    use fc_media::{DecodeCounters, MediaError, VideoFrame, VideoSession, VideoSessionInfo};
+
+    use super::*;
+    use crate::cursor::Cursor;
+    use crate::plan::SourceId;
+    use crate::plan::history::tests::{decoded, ms, picture};
+
+    /// Keyframes are this many pictures apart.
+    const GROUP: usize = 60;
+
+    /// Pictures at any times.
+    #[derive(Debug)]
+    struct Session {
+        info: VideoSessionInfo,
+        pts: Vec<Time>,
+        next: usize,
+        target: Time,
+        decoded: u64,
+        /// Cancelled before this picture.
+        stops_at: Option<usize>,
+    }
+
+    impl Session {
+        fn showing(&self, time: Time) -> usize {
+            self.pts.partition_point(|p| *p <= time).max(1) - 1
+        }
+    }
+
+    impl VideoSession for Session {
+        fn info(&self) -> &VideoSessionInfo {
+            &self.info
+        }
+        fn counters(&self) -> DecodeCounters {
+            DecodeCounters {
+                packets: self.decoded,
+                frames: self.decoded,
+            }
+        }
+        fn seek(&mut self, time: Time) -> Result<(), MediaError> {
+            if self.target != time {
+                let n = self.showing(time);
+                self.next = n - n % GROUP;
+                self.target = time;
+            }
+            Ok(())
+        }
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+            loop {
+                if self.stops_at == Some(self.next) {
+                    self.stops_at = None;
+                    return Err(MediaError::Cancelled);
+                }
+                let Some(pts) = self.pts.get(self.next) else {
+                    return Ok(None);
+                };
+                self.next += 1;
+                self.decoded += 1;
+                if self.next > self.showing(self.target) {
+                    return Ok(Some(picture(*pts, 0)));
+                }
+            }
+        }
+        fn keyframes_around(&self, time: Time) -> Option<Keyframes> {
+            let n = self.showing(time);
+            let before = n - n % GROUP;
+            Some(Keyframes {
+                before: self.pts.get(before).copied(),
+                after: self.pts.get(before + GROUP).copied(),
+            })
+        }
+    }
+
+    /// The speed measured decoding a file with `pts` from the keyframe before `to`, when every
+    /// picture takes 10 ms. With `stops_at`, on the second try.
+    fn speed(pts: Vec<Time>, to: Time, stops_at: Option<usize>) -> f64 {
+        let session = Session {
+            info: (*decoded()).clone(),
+            pts,
+            next: 0,
+            target: ms(-1),
+            decoded: 0,
+            stops_at,
+        };
+        let cursor = Cursor::new("a.mov".into(), Box::new(session));
+        let mut cursor = RunCursor::new(cursor, SourceId(1));
+        let mut paces = Paces::default();
+        for _ in 0..=usize::from(stops_at.is_some()) {
+            let (_, stats) = cursor.frame_at(to, &DecodeControl::none(), &mut |_, _, _| {});
+            let took = Duration::from_millis(10) * stats.frames;
+            paces.note(&cursor, stats.frames, took);
+        }
+        paces.of(&cursor).unwrap()
+    }
+
+    /// Recordings of a screen keep a picture until something changes.
+    #[test]
+    fn speed_is_measured_over_all_pictures_not_by_the_last_one() {
+        let close = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 0.25, "{a}, not {b}");
+        // 25 a second take 10 ms each.
+        let steady: Vec<Time> = (0..100).map(|n| ms(n * 40)).collect();
+        close(speed(steady.clone(), ms(1600), None), 4.0);
+        close(speed(steady, ms(1600), Some(20)), 4.0);
+        // Every tenth one stays for two seconds: 236 ms on average.
+        let held: Vec<Time> = (0..100).map(|n| ms(n * 40 + n / 10 * 1960)).collect();
+        for n in [38, 39, 40, 41] {
+            close(speed(held.clone(), held[n], None), 23.6);
+        }
+    }
 }

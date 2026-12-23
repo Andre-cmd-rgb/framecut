@@ -262,6 +262,12 @@ impl Cursor {
         Some(next - current.pts).filter(|d| *d > Time::ZERO)
     }
 
+    /// How far it has read: to the frame after the current one, or to the current one's end when
+    /// there is none.
+    pub fn read_to(&self) -> Option<Time> {
+        self.next_pts().or_else(|| self.current.as_ref()?.end())
+    }
+
     /// When the current frame stops showing: at the next one, or after its own duration when
     /// the next one can't be read. `None` for the last frame, which stays.
     pub fn shows_until(&self) -> Option<Time> {
