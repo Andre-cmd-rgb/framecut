@@ -111,8 +111,11 @@ impl Workspace {
         // The program stands still while a place in it is typed.
         self.pause_all(cx);
         let text = self.timecode_text(place);
-        let input =
-            cx.new(|cx| TextInput::new(TextModel::new(text, false), window, cx).with_mono());
+        let input = cx.new(|cx| {
+            TextInput::new(TextModel::new(text, false), window, cx)
+                .with_mono()
+                .named("Go to timecode")
+        });
         let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
             this.timecode_typed(&input.clone(), event, window, cx)
         });

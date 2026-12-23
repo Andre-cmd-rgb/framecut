@@ -1068,6 +1068,14 @@ fn undo_history_behaviour() {
     assert!(fx.p.undo() && fx.p.undo());
     assert!(!fx.p.undo());
     assert_eq!(fx.spans(fx.v2).len(), 2);
+
+    // Redo can be cleared alone: the project stays as it is.
+    let revision = fx.p.revision();
+    assert_eq!(fx.p.redo_label(), Some("Append"));
+    fx.p.clear_redo();
+    assert!(!fx.p.redo());
+    assert_eq!(fx.p.revision(), revision);
+    assert_eq!(fx.spans(fx.v2).len(), 2);
 }
 
 #[test]

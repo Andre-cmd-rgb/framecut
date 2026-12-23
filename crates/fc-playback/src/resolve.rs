@@ -100,6 +100,33 @@ impl AudioSource {
             }),
         })
     }
+
+    /// The sound of `media` as `resolver`'s picture sources say it, for
+    /// [`SourceResolver::audio`] of a resolver that knows no more than those: nothing for
+    /// files without a picture, and no format.
+    pub fn from_pictures(
+        resolver: &dyn SourceResolver,
+        media: MediaId,
+        original: bool,
+    ) -> Option<AudioSource> {
+        let sound = |s: ResolvedSource| {
+            Some(AudioSource {
+                stream: s.audio_stream?,
+                path: s.path,
+                version: s.version,
+                start: s.start,
+                format: None,
+            })
+        };
+        let preview = if original {
+            None
+        } else {
+            resolver.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        };
+        preview
+            .and_then(sound)
+            .or_else(|| resolver.original(media).and_then(sound))
+    }
 }
 
 pub trait SourceResolver: Send + Sync + std::fmt::Debug {
@@ -116,34 +143,16 @@ pub trait SourceResolver: Send + Sync + std::fmt::Debug {
     /// Why an export of `media` would silently have wrong colors, if it would: its curve or
     /// gamut has no profile and the user hasn't chosen one. Preview shows it as it can;
     /// exports refuse it.
-    fn unsupported_color(&self, media: MediaId) -> Option<String> {
-        let _ = media;
-        None
-    }
+    ///
+    /// Without a default, like [`SourceResolver::audio`]: a resolver around another one that
+    /// forgot it would export those colors after all.
+    fn unsupported_color(&self, media: MediaId) -> Option<String>;
     /// The sound of `media`: the original's if `original` (export), else the preview
     /// source's, or the original's when the proxy has none.
     ///
-    /// Resolvers that know more than the picture sources say (files without a picture, the
-    /// sound's own format) should answer it themselves.
-    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
-        let sound = |s: ResolvedSource| {
-            Some(AudioSource {
-                stream: s.audio_stream?,
-                path: s.path,
-                version: s.version,
-                start: s.start,
-                format: None,
-            })
-        };
-        let preview = if original {
-            None
-        } else {
-            self.preview(media, PreviewCeiling::ProxyAtViewerSize)
-        };
-        preview
-            .and_then(sound)
-            .or_else(|| self.original(media).and_then(sound))
-    }
+    /// Only the picture sources to go by: [`AudioSource::from_pictures`]. They say nothing of
+    /// files without a picture, so a resolver around another one asks that one instead.
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource>;
 }
 
 /// Resolves by probing: originals from a path table, camera proxies from a `Proxy/`
@@ -576,7 +585,7 @@ mod tests {
 
     #[test]
     fn resolvers_that_know_pictures_only_still_find_the_sound() {
-        // The default: from the picture sources, the original's when the proxy has none.
+        // From the picture sources, the original's when the proxy has none.
         #[derive(Debug)]
         struct Pictures;
         impl SourceResolver for Pictures {
@@ -592,6 +601,12 @@ mod tests {
                     audio_stream: (media.0 != 9).then_some(2),
                     ..crate::test_support::source(Path::new("original"))
                 })
+            }
+            fn unsupported_color(&self, _: MediaId) -> Option<String> {
+                None
+            }
+            fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+                AudioSource::from_pictures(self, media, original)
             }
         }
         let sound = |media, original| {

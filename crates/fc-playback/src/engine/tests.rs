@@ -18,7 +18,7 @@ use fc_timeline::{Edit, NewClip, Project, TrackKind};
 use super::present::MAX_LEAD;
 use super::*;
 use crate::plan::{FramePlan, Input, Side, Target};
-use crate::resolve::ResolvedSource;
+use crate::resolve::{AudioSource, ResolvedSource};
 use crate::sink::{SinkError, SinkPresent};
 use crate::test_support::source;
 use crate::trace::DecoderUse;
@@ -576,6 +576,12 @@ impl SourceResolver for Names {
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        AudioSource::from_pictures(self, media, original)
     }
 }
 
@@ -1843,6 +1849,12 @@ impl SourceResolver for Probing {
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+    }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        AudioSource::from_pictures(self, media, original)
     }
 }
 

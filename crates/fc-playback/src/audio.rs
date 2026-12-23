@@ -1092,6 +1092,9 @@ mod tests {
         fn original(&self, _: MediaId) -> Option<ResolvedSource> {
             None
         }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
         fn audio(&self, _: MediaId, _: bool) -> Option<AudioSource> {
             Some(AudioSource {
                 path: PathBuf::from(self.0),

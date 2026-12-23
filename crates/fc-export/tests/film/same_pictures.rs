@@ -19,8 +19,8 @@ use fc_media::{
 use fc_playback::grade::GradeParams;
 use fc_playback::plan::{FramePlan, Input, Mix, Target};
 use fc_playback::{
-    Engine, EngineConfig, PlaybackState, ResolvedSource, RoundedTimes, SinkError, SinkPresent,
-    SourceResolver, VideoSink,
+    AudioSource, Engine, EngineConfig, PlaybackState, ResolvedSource, RoundedTimes, SinkError,
+    SinkPresent, SourceResolver, VideoSink,
 };
 use fc_power::PreviewCeiling;
 use fc_render::{ColorSetup, Finish, OutputEncoding};
@@ -294,6 +294,12 @@ impl SourceResolver for Files {
     }
     fn original(&self, media: MediaId) -> Option<ResolvedSource> {
         self.source(&self.media.get(&media)?.0, false)
+    }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        AudioSource::from_pictures(self, media, original)
     }
 }
 

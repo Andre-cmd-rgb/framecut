@@ -472,11 +472,6 @@ impl Workspace {
         self.relink_media(window, cx);
     }
 
-    /// Opens the review for one source.
-    pub fn relink_source(&mut self, media: MediaId, window: &mut Window, cx: &mut Context<Self>) {
-        self.review_relink(vec![media], window, cx);
-    }
-
     /// Opens the review for the clips selected in the media browser.
     pub fn relink_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let media = self.chosen_media();

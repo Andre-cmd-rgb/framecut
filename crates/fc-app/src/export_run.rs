@@ -14,14 +14,16 @@ use std::time::Duration;
 use fc_core::MediaId;
 use fc_export::{
     CancelToken, ExportContext, ExportEvent, ExportFiles, ExportHandle, ExportJob, MayReplace,
+    PresetStatus, ProblemKind,
 };
 use fc_media::ProviderRegistry;
 use fc_platform::FileId;
 use fc_playback::{AudioSource, ResolvedSource, SourceResolver};
 use fc_power::{PowerProfile, PreviewCeiling};
 
+use crate::delivery::cannot_write;
 use crate::export_checks::{
-    CheckCache, Checked, Known, MediaFacts, Problem, Request, Snapshot, check, is_protected,
+    CheckCache, Checked, MediaFacts, Problem, Request, Snapshot, check, is_protected,
 };
 
 /// Creating, naming, comparing and removing files the way this platform does it safely.
@@ -94,9 +96,9 @@ impl RunEvent {
     }
 }
 
-/// Sources that were offline when the snapshot was taken and are back (relinked, or their
-/// drive is connected again) come from the open project; everything else is the snapshot's,
-/// colors included.
+/// Sources that can't be used the way the snapshot has them (offline, or another file took
+/// their place) but were relinked since or are back come from the open project; everything else
+/// is the snapshot's, colors included.
 #[derive(Debug)]
 struct Relinked {
     taken: Arc<dyn SourceResolver>,
@@ -139,13 +141,12 @@ impl SourceResolver for Relinked {
 /// `snapshot` with the sources it couldn't use replaced by the ones the open project has for
 /// them by now.
 fn with_relinked(snapshot: &mut Snapshot, now: &Current) {
-    let usable = |f: &MediaFacts| matches!(f.known, Known::Colors { .. }) && f.path.is_file();
     let mut media = (*snapshot.media).clone();
     let mut back = HashSet::new();
     for (id, facts) in &mut media {
-        if !usable(facts)
+        if !facts.is_usable()
             && let Some(found) = now.media.get(id)
-            && usable(found)
+            && found.is_usable()
         {
             *facts = found.clone();
             back.insert(*id);
@@ -308,12 +309,33 @@ pub fn refusals(
     let (job, context) = job(request, output, replaces, new, providers, profile);
     match fc_export::preflight(&job, &context, &CancelToken::new()) {
         Ok(found) => {
-            let text = |p: &fc_export::Problem| Problem::Refused(p.to_string());
+            let text = |p: &fc_export::Problem| {
+                let encoder =
+                    (p.kind == ProblemKind::Encoder).then(|| no_encoder(request, &context));
+                Problem::Refused(encoder.flatten().unwrap_or_else(|| p.to_string()))
+            };
             found.problems.iter().map(text).collect()
         }
         // Only a cancel ends it early, and nobody has this token.
         Err(e) => vec![Problem::Refused(e.to_string())],
     }
+}
+
+/// Why no encoder of this machine writes what `request` asks for, for the user. What each
+/// encoder said goes to the log.
+fn no_encoder(request: &Request, context: &ExportContext) -> Option<String> {
+    let (preset, rate) = (request.preset, request.snapshot.sequence.frame_rate());
+    let video = preset.writer_spec(rate).video;
+    let prefs = context.encode_preferences();
+    let status = PresetStatus {
+        preset,
+        probe: context.providers.probe_encoder(&video, &prefs),
+    };
+    if status.is_available() {
+        return None;
+    }
+    log::warn!("{preset} can't be exported here: {}", status.reason());
+    Some(cannot_write(&status, rate))
 }
 
 /// Checks and runs the export; returns how it ended.
@@ -355,6 +377,12 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
     tell(RunEvent::Output(output.clone()));
 
     let (job, context) = job(&request, output, replaces, new_files, providers, profile);
+    if let Some(why) = no_encoder(&request, &context) {
+        if shared.control().cancelled {
+            return ExportEvent::Cancelled;
+        }
+        return ExportEvent::Failed(why);
+    }
     let handle = {
         // Held while the job starts, so a cancel comes either before it or reaches it.
         let mut control = shared.control();
@@ -388,7 +416,7 @@ fn run(start: Start, shared: &Shared, tell: &dyn Fn(RunEvent)) -> ExportEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export_checks::Found;
+    use crate::export_checks::{Found, Known};
     use crate::testing::{TempDir, registry};
     use fc_core::{FrameRate, Time};
     use fc_export::{FrameRenderer, PARTIAL_MARKER, Preset};
@@ -635,6 +663,37 @@ mod tests {
         );
     }
 
+    /// Neither the press nor a row of the queue shows what encoders say.
+    #[test]
+    fn a_machine_without_an_encoder_is_told_so_in_plain_words() {
+        let dir = TempDir::new("run-no-encoder");
+        let request = request(dir.path(), 1);
+        let rate = FrameRate::FPS_24;
+        let probe = ProviderRegistry::new()
+            .probe_encoder(&request.preset.writer_spec(rate).video, &Default::default());
+        let preset = request.preset;
+        let plain = cannot_write(&PresetStatus { preset, probe }, rate);
+        let output = dir.path().join("Trip.mov");
+        let found = refusals(&request, output, false, ProviderRegistry::new(), profile());
+        assert_eq!(found, [Problem::Refused(plain.clone())]);
+
+        let (tx, rx) = channel();
+        let start_ = Start {
+            request,
+            protected: Arc::new([]),
+            new_files: NewFiles::default(),
+            current: None,
+            providers: ProviderRegistry::new(),
+            profile: profile(),
+            launch: NEVER,
+        };
+        let _running = start(start_, move |e| {
+            let _ = tx.send(e);
+        });
+        assert!(matches!(finish(&rx).2, ExportEvent::Failed(why) if why == plain));
+        assert_eq!(files(dir.path()), [""; 0]);
+    }
+
     #[test]
     fn a_cancelled_export_leaves_nothing() {
         let dir = TempDir::new("run-cancel");
@@ -755,6 +814,9 @@ mod tests {
         fn unsupported_color(&self, _: MediaId) -> Option<String> {
             Some(self.0.into())
         }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
+        }
     }
 
     /// A clip that was offline when the export was queued and was relinked since exports; one
@@ -769,6 +831,7 @@ mod tests {
         let facts = |path: &Path, gate| MediaFacts {
             name: "clip".into(),
             path: path.to_path_buf(),
+            read: None,
             known: Known::Colors {
                 gate,
                 why: String::new(),
@@ -805,5 +868,46 @@ mod tests {
             assert_eq!(resolver.unsupported_color(id).as_deref(), Some(from));
             assert_eq!(resolver.original(id).unwrap().path, Path::new(from));
         }
+    }
+
+    /// Another file is where a waiting export's source was; the project was relinked to the
+    /// source's new place meanwhile.
+    #[test]
+    fn a_replaced_source_comes_from_where_it_was_relinked_to() {
+        let dir = TempDir::new("run-replaced");
+        let (old, new) = (dir.path().join("a.mov"), dir.path().join("moved.mov"));
+        let sample = crate::testing::SampleClip {
+            frames: 2,
+            ..Default::default()
+        };
+        crate::testing::write_clip(&old, &sample);
+        let id = MediaId(1);
+        let facts = |path: &Path| {
+            let mut project = fc_timeline::Project::new();
+            let id = project.add_media(path);
+            let clip = crate::testing::importer().relink_clip(path).unwrap();
+            let mut catalog = fc_catalog::Catalog::new();
+            catalog.insert(id, clip).unwrap();
+            let media = project.media_ref(id).unwrap();
+            let profiles = crate::testing::profiles();
+            MediaFacts::of(media, None, catalog.get(id), &profiles)
+        };
+        let mut snapshot = request(dir.path(), 1).snapshot;
+        snapshot.media = Arc::new(HashMap::from([(id, facts(&old))]));
+        snapshot.resolver = Arc::new(Named("snapshot"));
+        std::fs::rename(&old, &new).unwrap();
+        let other = crate::testing::SampleClip {
+            frames: 5,
+            ..sample
+        };
+        crate::testing::write_clip(&old, &other);
+        let now = Current {
+            resolver: Arc::new(Named("open project")),
+            media: Arc::new(HashMap::from([(id, facts(&new))])),
+        };
+        with_relinked(&mut snapshot, &now);
+        assert_eq!(snapshot.media[&id].path, new);
+        let original = snapshot.resolver.original(id).unwrap();
+        assert_eq!(original.path, Path::new("open project"));
     }
 }

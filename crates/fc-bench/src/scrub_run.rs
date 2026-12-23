@@ -73,6 +73,12 @@ impl SourceResolver for Originals {
     fn original(&self, media: fc_core::MediaId) -> Option<fc_playback::ResolvedSource> {
         self.0.original(media)
     }
+    fn name(&self, media: fc_core::MediaId) -> Option<String> {
+        self.0.name(media)
+    }
+    fn unsupported_color(&self, media: fc_core::MediaId) -> Option<String> {
+        self.0.unsupported_color(media)
+    }
     fn audio(&self, media: fc_core::MediaId, _: bool) -> Option<fc_playback::AudioSource> {
         self.0.audio(media, true)
     }

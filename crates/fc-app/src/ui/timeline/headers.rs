@@ -257,7 +257,7 @@ impl Workspace {
             .unwrap_or_default()
             .to_string();
         let model = TextModel::new(name, false).with_max_chars(NAME_CHARS);
-        let input = cx.new(|cx| TextInput::new(model, window, cx));
+        let input = cx.new(|cx| TextInput::new(model, window, cx).named("Track name"));
         let events = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
             this.renaming_event(track, event, window, cx)
         });
@@ -384,6 +384,7 @@ impl Workspace {
             Some(TimelineDrag::Move { track, target, active: true, .. })
                 if target == &id && target != track
         );
+        let label = track.label.clone();
         let flag_button = move |name: &'static str,
                                 glyph: Icon,
                                 on: bool,
@@ -393,6 +394,8 @@ impl Workspace {
                                 cx: &mut Context<Self>| {
             icon_toggle((name, id.0), glyph, on, theme)
                 .size(px(22.))
+                // Every track has the same buttons.
+                .aria_label(format!("{tip} {label}"))
                 .tooltip(tooltip(tip, None))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut f = flags;

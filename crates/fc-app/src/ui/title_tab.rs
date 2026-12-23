@@ -5,7 +5,8 @@ use fc_core::ClipId;
 use fc_timeline::Clip;
 use fc_titles::{Align, Color, FadeCurve, SafeArea, Template, TitleSpec};
 use gpui::{
-    AnyElement, Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, IntoElement, Role, SharedString, Stateful, Toggled, Window, div,
+    prelude::*, px,
 };
 
 use crate::commands::{self, command_for};
@@ -15,7 +16,8 @@ use crate::theme::Theme;
 use crate::title_editor::{Choice, SWATCHES, row_count, row_label, weight};
 use crate::titles::{self, TEMPLATES, Title};
 use crate::ui::clip_decor::paint_color;
-use crate::ui::inspector::{note, section, section_with};
+use crate::ui::focus::Control;
+use crate::ui::inspector::{SECTION_BUTTON, note, section, section_with};
 use crate::ui::value_field::ValueKey;
 use crate::ui::{
     TEXT_SMALL, TEXT_XS, button, checkbox, command_tooltip, icon_button, segment, segmented,
@@ -44,6 +46,7 @@ fn labeled(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div
         .justify_between()
         .gap_2()
         .min_h(px(30.))
+        .py(px(2.))
         .text_size(px(TEXT_SMALL))
         .child(div().flex_none().text_color(theme.text_muted).child(label))
         .child(control)
@@ -127,6 +130,7 @@ impl Workspace {
     fn choices(
         &self,
         id: &'static str,
+        name: &'static str,
         options: impl IntoIterator<Item = (&'static str, Choice, bool, Option<&'static str>)>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -134,6 +138,8 @@ impl Workspace {
         segmented(theme).children(options.into_iter().enumerate().map(
             |(i, (label, choice, active, tip))| {
                 segment((id, i), label, active, theme)
+                    .h(px(24.))
+                    .aria_label(format!("{name}: {label}"))
                     .flex_grow(1.)
                     .px(px(5.))
                     .on_click(cx.listener(move |this, _, _, cx| this.choose_for_title(&choice, cx)))
@@ -160,7 +166,7 @@ impl Workspace {
         });
         section("Template", theme)
             .child(
-                self.choices("title-template", options, theme, cx)
+                self.choices("title-template", "Template", options, theme, cx)
                     .w_full()
                     .my_1(),
             )
@@ -178,7 +184,10 @@ impl Workspace {
         let place_and_date = spec.template == Template::PlaceAndDate;
         let refill = place_and_date.then(|| {
             icon_button("title-refill", Icon::Reset, theme)
-                .size(px(20.))
+                .size(px(SECTION_BUTTON))
+                .when_some(command_for::<commands::RefillTitle>(), |d, c| {
+                    d.aria_label(c.label)
+                })
                 .tooltip(command_tooltip(
                     command_for::<commands::RefillTitle>(),
                     self.is_mac(cx),
@@ -253,11 +262,14 @@ impl Workspace {
         let swatches = SWATCHES.iter().enumerate().map(|(i, &color)| {
             div()
                 .id(("title-swatch", i))
-                .p(px(2.))
+                .control(Role::RadioButton, titles::hex(color), theme.accent_text)
+                .aria_toggled(Toggled::from(color == current))
+                .p(px(3.))
                 .rounded(px(6.))
                 .border_1()
+                // Not the accent, which the focus ring has.
                 .border_color(if color == current {
-                    theme.accent
+                    theme.text
                 } else {
                     theme.panel.opacity(0.)
                 })
@@ -354,12 +366,12 @@ impl Workspace {
             .child(self.color_rows(spec.color, theme, cx))
             .child(labeled(
                 "Align",
-                self.choices("title-align", align, theme, cx),
+                self.choices("title-align", "Align", align, theme, cx),
                 theme,
             ))
             .child(labeled(
                 "Weight",
-                self.choices("title-weight", weights, theme, cx),
+                self.choices("title-weight", "Weight", weights, theme, cx),
                 theme,
             ))
             .children(switches)
@@ -388,7 +400,7 @@ impl Workspace {
         });
         section("Safe area", theme).child(labeled(
             "Margins",
-            self.choices("title-margins", options, theme, cx),
+            self.choices("title-margins", "Margins", options, theme, cx),
             theme,
         ))
     }
@@ -411,7 +423,7 @@ impl Workspace {
             ))
             .child(labeled(
                 "Curve",
-                self.choices("title-curve", curves, theme, cx),
+                self.choices("title-curve", "Fade curve", curves, theme, cx),
                 theme,
             ))
     }

@@ -251,6 +251,18 @@ impl SourceResolver for Remap {
             .flatten()
     }
 
+    fn name(&self, media: MediaId) -> Option<String> {
+        (media == self.local)
+            .then(|| self.inner.name(self.media))
+            .flatten()
+    }
+
+    fn unsupported_color(&self, media: MediaId) -> Option<String> {
+        (media == self.local)
+            .then(|| self.inner.unsupported_color(self.media))
+            .flatten()
+    }
+
     fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
         (media == self.local)
             .then(|| self.inner.audio(self.media, original))
@@ -808,6 +820,9 @@ mod tests {
         }
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
         }
         /// More than its picture says, as for a file without one.
         fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
@@ -1400,6 +1415,12 @@ mod tests {
         }
         fn original(&self, media: MediaId) -> Option<ResolvedSource> {
             self.preview(media, PreviewCeiling::ProxyAtViewerSize)
+        }
+        fn unsupported_color(&self, _: MediaId) -> Option<String> {
+            None
+        }
+        fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+            AudioSource::from_pictures(self, media, original)
         }
     }
 

@@ -11,6 +11,7 @@ pub mod import_strip;
 pub mod inspector;
 mod level_rows;
 pub mod media_browser;
+pub mod media_keys;
 pub mod menu;
 pub mod palette;
 pub mod panel;
@@ -21,12 +22,14 @@ pub mod report_dialog;
 pub mod shots;
 pub mod start_panel;
 mod text_geometry;
+mod text_history;
 pub mod text_input;
 pub mod timecode_entry;
 pub mod timeline;
 mod title_tab;
 mod transition_panel;
 pub mod value_field;
+pub mod value_keys;
 pub mod viewer_panel;
 pub(crate) mod wave_tiles;
 
@@ -335,11 +338,15 @@ pub fn checkbox(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
+        .control(Role::CheckBox, label.clone(), theme.accent_text)
+        .aria_toggled(Toggled::from(on))
         .flex()
         .items_center()
         .gap_2()
+        .rounded(px(3.))
         .text_size(px(TEXT_SMALL))
         .cursor_pointer()
         .child(
@@ -357,7 +364,7 @@ pub fn checkbox(
                         .child(icon(Icon::Check, 11., theme.on_accent))
                 }),
         )
-        .child(label.into())
+        .child(label)
 }
 
 /// Mutually exclusive choices drawn as one control: `[ Source | Timeline ]`.
@@ -595,6 +602,7 @@ impl Workspace {
     }
 
     fn end_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_key_steps(cx);
         if self.divider_drag.take().is_some() {
             self.save_settings();
             cx.notify();
@@ -606,6 +614,7 @@ impl Workspace {
         if self.scrubbing_source {
             self.end_source_scrub();
         }
+        let before = self.project.revision();
         // A value field's scrub previews through the grade drag; it ends both.
         if self.values.scrub.is_some() {
             self.value_scrub_end(window, cx);
@@ -614,6 +623,7 @@ impl Workspace {
         } else {
             self.end_level(true, cx);
         }
+        self.slider_released(before);
     }
 
     fn render_top_bar(
@@ -918,7 +928,6 @@ impl Workspace {
                     .add(self.inspector_tab as u8)
                     .add(self.grade_target())
                     .add(self.grade.bypass)
-                    .add(self.values.focused)
                     .add(self.values.typing.as_ref().map(|t| t.key))
                     .add(self.values.scrub.as_ref().map(|s| s.0))
                     .add(self.tl.edit.revision())
@@ -965,7 +974,7 @@ impl Workspace {
                     self.frame_layout.media_width
                 };
                 let window_h = f32::from(window.viewport_size().height);
-                self.render_media_browser(grid, width, window_h, &theme, cx)
+                self.render_media_browser(grid, width, window_h, &theme, window, cx)
                     .into_any_element()
             }
             PanelKind::Inspector => self.render_inspector(&theme, window, cx).into_any_element(),

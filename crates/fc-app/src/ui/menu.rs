@@ -1,13 +1,14 @@
 //! A small popover menu for right-clicks. Every row runs a command from the `commands!` table
 //! and shows its key, so a menu is never the only way to an action.
 //!
-//! It opens below and to the right of the click, flipped to stay in the window. `↑`/`↓` move,
-//! `Enter` runs, `Esc` or a click outside closes. The native video surface covers GPUI, so a
-//! menu over the viewer hides the picture while it is open (as the palette does).
+//! It opens below and to the right of the click, flipped to stay in the window. `↑`/`↓`, `Home`
+//! and `End` move, `Enter` or `Space` runs, `Esc` or a click outside closes. The menu keeps the
+//! keyboard and screen readers follow the selected row. The native video surface covers GPUI,
+//! so a menu over the viewer hides the picture while it is open (as the palette does).
 
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, SharedString, Size, Window, div, point, prelude::*, px, size,
+    Point, Role, SharedString, Size, Toggled, Window, div, point, prelude::*, px, size,
 };
 
 use crate::commands::{self, Command, Run};
@@ -147,6 +148,12 @@ impl Menu {
         }
     }
 
+    /// Moves it to the first (or last) enabled row.
+    pub fn select_end(&mut self, last: bool) {
+        self.selected = None;
+        self.move_selection(!last);
+    }
+
     /// What the selected row runs, if it is enabled.
     pub fn selected_run(&self) -> Option<Run> {
         self.selected
@@ -222,7 +229,11 @@ impl Workspace {
                 menu.move_selection(true);
                 cx.notify();
             }
-            "enter" => {
+            "home" | "end" => {
+                menu.select_end(e.keystroke.key == "end");
+                cx.notify();
+            }
+            "enter" | "space" => {
                 if let Some(run) = menu.selected_run() {
                     self.run_menu_row(run, window, cx);
                 }
@@ -252,6 +263,17 @@ impl Workspace {
                 let run = item.run;
                 div()
                     .id(("menu-row", i))
+                    .aria_label(item.label.clone())
+                    .map(|d| {
+                        if checks {
+                            d.role(Role::MenuItemCheckBox)
+                                .aria_toggled(Toggled::from(item.checked))
+                        } else {
+                            d.role(Role::MenuItem)
+                        }
+                    })
+                    .when_some(item.keys.clone(), |d, k| d.aria_keyshortcuts(k))
+                    .when(active, |d| d.aria_active_descendant())
                     .h(px(ROW_H))
                     .mx_1()
                     .px_2()
@@ -281,18 +303,14 @@ impl Workspace {
                     )
                     .children(item.keys.clone().map(|k| keycap(k, theme)))
                     .when_some(item.disabled.clone(), |d, why| {
-                        d.tooltip(crate::ui::tooltip(why, None))
+                        d.aria_description(why.clone())
+                            .tooltip(crate::ui::tooltip(why, None))
                     })
-                    .when(enabled, |d| {
-                        d.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(run) = run {
-                                    this.run_menu_row(run, window, cx);
-                                }
-                            }),
-                        )
+                    .when_some(run.filter(|_| enabled), |d, run| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_menu_row(run, window, cx)
+                            }))
                     })
                     .into_any_element()
             }
@@ -300,10 +318,12 @@ impl Workspace {
         let origin = menu.origin;
         let panel = div()
             .id("menu")
+            .role(Role::Menu)
             .key_context("Menu")
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::menu_key))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // On a row or between two, no button of the mouse closes it.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .absolute()
             .left(origin.x)
             .top(origin.y)
@@ -397,6 +417,10 @@ mod tests {
         m.move_selection(false);
         assert_eq!(m.selected, Some(3));
         assert!(m.selected_run().is_some());
+        m.select_end(false);
+        assert_eq!(m.selected, Some(0));
+        m.select_end(true);
+        assert_eq!(m.selected, Some(3));
         // Height: three rows, a separator, padding and the border.
         assert_eq!(
             m.size().height,

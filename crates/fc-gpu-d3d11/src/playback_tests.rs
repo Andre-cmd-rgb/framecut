@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use fc_core::{FrameRate, MediaId};
 use fc_media::ProviderRegistry;
 use fc_playback::trace::Fate;
-use fc_playback::{Engine, EngineConfig, ResolvedSource, SourceResolver, VideoSink};
+use fc_playback::{AudioSource, Engine, EngineConfig, ResolvedSource, SourceResolver, VideoSink};
 use fc_power::{MachineInfo, PowerObservation, PreviewCeiling, UserOverride};
 use fc_render::OutputEncoding;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET};
@@ -25,6 +25,12 @@ impl SourceResolver for NoFiles {
     }
     fn original(&self, _: MediaId) -> Option<ResolvedSource> {
         None
+    }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: MediaId, original: bool) -> Option<AudioSource> {
+        AudioSource::from_pictures(self, media, original)
     }
 }
 

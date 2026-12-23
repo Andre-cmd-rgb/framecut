@@ -1410,6 +1410,12 @@ impl fc_playback::SourceResolver for Names {
             is_proxy: false,
         })
     }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, _: MediaId, _: bool) -> Option<fc_playback::AudioSource> {
+        None
+    }
 }
 
 #[test]

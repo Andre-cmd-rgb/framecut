@@ -151,6 +151,12 @@ impl fc_playback::SourceResolver for OneFile {
             is_proxy: false,
         })
     }
+    fn unsupported_color(&self, _: fc_core::MediaId) -> Option<String> {
+        None
+    }
+    fn audio(&self, media: fc_core::MediaId, original: bool) -> Option<fc_playback::AudioSource> {
+        fc_playback::AudioSource::from_pictures(self, media, original)
+    }
 }
 
 /// Shows a timeline of one clip in `sink`, with `texture` as its decoded frame.

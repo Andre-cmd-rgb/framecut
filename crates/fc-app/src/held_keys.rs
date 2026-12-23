@@ -55,8 +55,9 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn key_released(&mut self, e: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    pub(crate) fn key_released(&mut self, e: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.held_keys.released(&e.keystroke.key);
+        self.end_key_steps(cx);
     }
 
     /// The window lost or got the keyboard: a key let go of elsewhere is never reported.
