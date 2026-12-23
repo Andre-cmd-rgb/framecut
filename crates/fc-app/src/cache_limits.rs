@@ -3,6 +3,9 @@
 //! Once a session, a while after the window opened, each cache over its limit loses the files
 //! written longest ago. One that is still needed is made again then, and is among the newest
 //! from there on, so nothing has to be written down when a cached file is read.
+//!
+//! The data folder may be any folder of the user's (`FRAMECUT_DATA_DIR`), so only files named as
+//! the caches name theirs are removed, and links are never followed.
 
 use std::fs;
 use std::io;
@@ -82,6 +85,27 @@ fn trim(dir: &Path, now: SystemTime) -> (usize, u64) {
     removed
 }
 
+/// Whether the cache with files ending in `extension` wrote one called `name`: the hash of what
+/// it is about, or `dir-` and the hash of a folder.
+fn is_ours(name: &str, extension: &str) -> bool {
+    let hash = name
+        .strip_suffix(extension)
+        .and_then(|n| n.strip_suffix('.'));
+    let hash = hash.map(|n| n.strip_prefix("dir-").unwrap_or(n));
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    hash.is_some_and(|h| h.len() == 32 && h.bytes().all(hex))
+}
+
+/// Whether it called one so while writing it: `<name>.<process>-<count>.tmp`.
+fn is_unfinished(name: &str, extension: &str) -> bool {
+    let writer = name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.'));
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    writer.is_some_and(|(whole, by)| {
+        let by = by.split_once('-');
+        is_ours(whole, extension) && by.is_some_and(|(pid, n)| number(pid) && number(n))
+    })
+}
+
 /// Folders of earlier versions of the cache whose folder is `current`: nothing reads them.
 fn older_versions(dir: &Path, current: &str) -> Vec<PathBuf> {
     let version = |name: &str| {
@@ -95,7 +119,9 @@ fn older_versions(dir: &Path, current: &str) -> Vec<PathBuf> {
     entries
         .filter(|e| {
             let of = e.file_name().to_str().and_then(version);
+            // Not a link either.
             of.is_some_and(|(name, v)| name == cache && v < now)
+                && e.file_type().is_ok_and(|t| t.is_dir())
         })
         .map(|e| e.path())
         .collect()
@@ -103,8 +129,11 @@ fn older_versions(dir: &Path, current: &str) -> Vec<PathBuf> {
 
 /// Brings the files of `cache` in `dir` under `limit` bytes, and well under, so that the next
 /// few don't bring it back over; without a limit, removes them all. Touches no other files,
-/// and no folders.
+/// and no folders. Does nothing where `dir` is a link.
 fn trim_folder(dir: &Path, cache: &Cache, limit: Option<u64>, now: SystemTime) -> (usize, u64) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return (0, 0);
+    }
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let mut unfinished = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -116,13 +145,14 @@ fn trim_folder(dir: &Path, cache: &Cache, limit: Option<u64>, now: SystemTime) -
         if !meta.is_file() {
             continue;
         }
-        let path = entry.path();
-        match path.extension().and_then(|e| e.to_str()) {
-            Some(e) if e == cache.extension => files.push((written, meta.len(), path)),
-            Some("tmp") if now.duration_since(written).is_ok_and(|d| d > UNFINISHED) => {
-                unfinished.push((written, meta.len(), path));
-            }
-            _ => {}
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_ours(name, cache.extension) {
+            files.push((written, meta.len(), entry.path()));
+        } else if is_unfinished(name, cache.extension)
+            && now.duration_since(written).is_ok_and(|d| d > UNFINISHED)
+        {
+            unfinished.push((written, meta.len(), entry.path()));
         }
     }
     files.sort_unstable();
@@ -136,7 +166,12 @@ fn trim_folder(dir: &Path, cache: &Cache, limit: Option<u64>, now: SystemTime) -
         }
     }
     let mut removed = (0, 0);
-    for (_, size, path) in files.drain(..old).chain(unfinished) {
+    for (written, size, path) in files.drain(..old).chain(unfinished) {
+        // Another Framecut may have written it again meanwhile.
+        let now = fs::symlink_metadata(&path).and_then(|m| m.modified());
+        if now.is_ok_and(|now| now != written) {
+            continue;
+        }
         match fs::remove_file(&path) {
             Ok(()) => removed = (removed.0 + 1, removed.1 + size),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -170,18 +205,26 @@ mod tests {
         names
     }
 
+    /// A name as the caches give them.
+    fn hashed(c: char) -> String {
+        c.to_string().repeat(32)
+    }
+
     #[test]
     fn a_cache_over_its_limit_loses_its_oldest_files() {
         let dir = TempDir::new("cache-limit");
         let now = SystemTime::now();
-        for (name, hours) in [("a", 5), ("b", 1), ("c", 9), ("d", 3), ("e", 7)] {
-            write(&dir.path().join(format!("{name}.qoi")), 100, hours, now);
+        let file = |name: char| format!("{}.qoi", hashed(name));
+        for (name, hours) in [('a', 5), ('b', 1), ('c', 9), ('d', 3), ('e', 7)] {
+            write(&dir.path().join(file(name)), 100, hours, now);
         }
         // Not the cache's.
         write(&dir.path().join("notes.txt"), 1000, 99, now);
         // Being written, and left by a crash.
-        write(&dir.path().join("f.qoi.1-1.tmp"), 100, 1, now);
-        write(&dir.path().join("g.qoi.1-2.tmp"), 100, 30, now);
+        let writing = format!("{}.1-1.tmp", file('f'));
+        write(&dir.path().join(&writing), 100, 1, now);
+        let crashed = format!("{}.1-2.tmp", file('0'));
+        write(&dir.path().join(crashed), 100, 30, now);
         let trim = |limit| trim_folder(dir.path(), &CACHES[0], Some(limit), now);
         assert_eq!(
             trim(500),
@@ -189,7 +232,7 @@ mod tests {
             "at its limit, only what a crash left goes"
         );
         assert_eq!(trim(499), (2, 200), "down to four fifths");
-        let left = ["a.qoi", "b.qoi", "d.qoi", "f.qoi.1-1.tmp", "notes.txt"];
+        let left = [file('a'), file('b'), file('d'), writing, "notes.txt".into()];
         assert_eq!(names(dir.path()), left);
         assert_eq!(trim(499), (0, 0));
     }
@@ -206,15 +249,126 @@ mod tests {
             "other-v1",
         ];
         for folder in folders {
-            write(&dir.path().join(folder).join("a.qoi"), 10, 1, now);
+            let file = format!("{}.qoi", hashed('a'));
+            write(&dir.path().join(folder).join(file), 10, 1, now);
         }
-        write(&dir.path().join("probe-v0/b.json"), 10, 1, now);
+        let probe = format!("probe-v0/{}.json", hashed('b'));
+        write(&dir.path().join(probe), 10, 1, now);
         assert_eq!(trim(dir.path(), now), (2, 20));
         // A folder that holds something else stays, as does a newer version's.
         let left = ["other-v1", "probe-v0", THUMBNAIL_DIR, "thumb-v99"];
         assert_eq!(names(dir.path()), left);
-        assert_eq!(names(&dir.path().join("probe-v0")), ["a.qoi"]);
+        let theirs = [format!("{}.qoi", hashed('a'))];
+        assert_eq!(names(&dir.path().join("probe-v0")), theirs);
         // No caches yet.
         assert_eq!(trim(&dir.path().join("none"), now), (0, 0));
+    }
+
+    /// The names the caches give their files today are the ones looked for.
+    #[test]
+    fn the_caches_files_are_recognized() {
+        let path = PathBuf::from("/footage/A001.mov");
+        let stamp = |size| fc_catalog::FileStamp {
+            size,
+            modified: None,
+        };
+        let probe = fc_catalog::cache::ProbeKey {
+            path: path.clone(),
+            stamp: stamp(7),
+            providers: "p=1".into(),
+        };
+        let picture = fc_catalog::ThumbnailSpec {
+            media: fc_core::MediaId(1),
+            role: fc_catalog::SourceRole::Original,
+            path: path.clone(),
+            stamp: stamp(7),
+            stream: 0,
+            rotation: 0,
+            sample_aspect_ratio: None,
+            tagged: fc_media::ColorTags::UNKNOWN,
+            profile: None,
+            at: None,
+            size: fc_catalog::ThumbnailSize::DEFAULT,
+        };
+        let sound = fc_waveform::cache::WaveformKey {
+            path,
+            stamp: fc_waveform::FileStamp {
+                size: 7,
+                modified: None,
+            },
+            stream: 1,
+            providers: "p=1".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bucket: 256,
+        };
+        let names = [
+            format!("{}.qoi", picture.cache_key("p=1")),
+            sound.file_name(),
+            probe.file_name(),
+        ];
+        for (cache, name) in CACHES.iter().zip(names) {
+            assert!(is_ours(&name, cache.extension), "{name}");
+        }
+    }
+
+    /// The data folder may be any folder of the user's: what only looks like a cache's file
+    /// stays.
+    #[test]
+    fn only_files_a_cache_wrote_go() {
+        let dir = TempDir::new("cache-names");
+        let now = SystemTime::now();
+        let hash = &hashed('c');
+        let theirs = [
+            "film.json",
+            "cccc.json",
+            "notes.tmp",
+            "film.json.1-1.tmp",
+            &format!("copy-{hash}.json"),
+            &format!("{hash}.json.bak.tmp"),
+            &format!("{}.json", hash.to_uppercase()),
+        ];
+        let ours = [
+            format!("{hash}.json"),
+            format!("dir-{hash}.json"),
+            format!("{hash}.json.41-7.tmp"),
+        ];
+        let old = dir.path().join("probe-v0");
+        for name in theirs.into_iter().chain(ours.iter().map(String::as_str)) {
+            write(&old.join(name), 10, 99, now);
+        }
+        assert_eq!(trim(dir.path(), now), (3, 30));
+        let mut theirs = theirs.map(str::to_owned);
+        theirs.sort_unstable();
+        assert_eq!(names(&old), theirs);
+    }
+
+    /// A cache's folder that is a link leads to a folder that isn't the cache's.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("cache-links");
+        let now = SystemTime::now();
+        let name = &format!("{}.json", hashed('a'));
+        let elsewhere = dir.path().join("elsewhere");
+        write(&elsewhere.join(name), 10, 99, now);
+        let caches = dir.path().join("Cache");
+        fs::create_dir(&caches).unwrap();
+        symlink(&elsewhere, caches.join("probe-v0")).unwrap();
+        symlink(&elsewhere, caches.join(PROBE_DIR)).unwrap();
+        let current = &CACHES[2];
+        assert_eq!(trim(&caches, now), (0, 0));
+        assert_eq!(
+            trim_folder(&caches.join(PROBE_DIR), current, Some(0), now),
+            (0, 0)
+        );
+        // Nor is a link in a cache's folder a file of it.
+        fs::create_dir(caches.join("probe-v1")).unwrap();
+        symlink(elsewhere.join(name), caches.join("probe-v1").join(name)).unwrap();
+        assert_eq!(trim(&caches, now), (0, 0));
+        assert_eq!(names(&elsewhere), [name.as_str()]);
+        assert_eq!(names(&caches), ["probe-v0", "probe-v1", PROBE_DIR]);
     }
 }
