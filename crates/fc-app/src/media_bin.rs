@@ -46,6 +46,10 @@ pub struct MediaBin {
     /// Where an import met the footage of missing sources.
     pub(crate) found: HashMap<MediaId, PathBuf>,
     pub scroll: ScrollHandle,
+    /// Of the open dialog, the files that were not imported and the recent projects.
+    pub(crate) dialog_scroll: ScrollHandle,
+    pub(crate) failures_scroll: ScrollHandle,
+    pub(crate) recent_scroll: ScrollHandle,
     /// The browser's lines as they were last drawn.
     pub(crate) lines: Option<crate::ui::media_browser::BrowserLines>,
     /// The keyboard's place in the browser (`ui/media_keys.rs`).
@@ -70,6 +74,9 @@ impl MediaBin {
             dialog_task: None,
             found: HashMap::new(),
             scroll: ScrollHandle::new(),
+            dialog_scroll: ScrollHandle::new(),
+            failures_scroll: ScrollHandle::new(),
+            recent_scroll: ScrollHandle::new(),
             lines: None,
             focus: cx.focus_handle().tab_stop(true),
             recent,
@@ -228,6 +235,7 @@ impl Workspace {
     ) {
         self.menu = None;
         self.bin.dialog = Some(dialog);
+        self.bin.dialog_scroll = ScrollHandle::new();
         self.bin.dialog_task = None;
         window.focus(&self.bin.dialog_focus, cx);
         cx.notify();

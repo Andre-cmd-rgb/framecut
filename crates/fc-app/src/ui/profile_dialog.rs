@@ -15,6 +15,7 @@ use gpui::{AnyElement, Context, FontWeight, KeyDownEvent, Role, Window, div, pre
 
 use crate::media_bin::MediaDialog;
 use crate::theme::Theme;
+use crate::ui::focus::Scrolls;
 use crate::ui::{TEXT_XS, button, dialog, primary_button};
 use crate::workspace::Workspace;
 
@@ -120,6 +121,7 @@ impl Workspace {
                     .aria_label("Input profile")
                     .min_h_0()
                     .overflow_y_scroll()
+                    .scrolls_to_controls(&self.bin.dialog_scroll)
                     .flex()
                     .flex_col()
                     .gap(px(2.))
