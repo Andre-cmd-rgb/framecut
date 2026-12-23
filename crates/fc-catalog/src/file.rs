@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fc_core::Time;
+use fc_core::{FrameRate, Rational, Time};
 use fc_media::{SourceDescription, StreamDescription, VideoStreamInfo};
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +86,7 @@ pub struct SourceFile {
     /// when they move. `None` for proxies, and for a file whose content could not be read.
     #[serde(default)]
     pub identity: Option<SourceIdentity>,
-    /// Decoded first and last video frame times, once measured.
+    /// The first and last video frame times, once measured.
     pub frame_span: Option<FrameSpan>,
 }
 
@@ -112,25 +112,15 @@ impl SourceFile {
     /// How long clips of this file may be, from source time zero (the video stream's first
     /// presentation time).
     ///
-    /// The video stream's declared duration, else the container's. When the catalog has
-    /// measured where the video's pictures are ([`SourceFile::frame_span`]) and the declared
-    /// length disagrees with them by more than a frame (a container duration that includes a
-    /// longer audio tail, common in Matroska, whose video streams declare no duration of
-    /// their own), the pictures bound it instead: the last one's time plus a frame at the
-    /// stream's average rate, so a clip never runs past the last picture.
+    /// Up to the end of the last picture, once the catalog has measured where the video's
+    /// pictures are ([`SourceFile::frame_span`]). What the file says of itself is only used
+    /// until then and for files without pictures: a file cut without encoding holds pictures
+    /// past the end it declares or stops before it, and a container's duration may include a
+    /// longer sound track.
     ///
     /// A file that was cut off is as long as what is left of it.
     pub fn duration(&self) -> Option<Time> {
-        let declared = self.declared_duration();
-        let length = match (declared, self.picture_duration()) {
-            (Some(d), Some((pictures, frame)))
-                if d >= pictures - frame && d <= pictures + frame =>
-            {
-                Some(d)
-            }
-            (_, Some((pictures, _))) => Some(pictures),
-            (_, None) => declared,
-        };
+        let length = self.picture_duration().or_else(|| self.declared_duration());
         match self.kept() {
             Some(kept) => Some(length.map_or(kept, |l| l.min(kept))),
             None => length,
@@ -152,15 +142,44 @@ impl SourceFile {
         Some((main.cut_off? - main.start.unwrap_or_default()).max(Time::ZERO))
     }
 
-    /// From source time zero to the end of the last picture, by the measured span, and the
-    /// frame length used for the last picture.
-    fn picture_duration(&self) -> Option<(Time, Time)> {
+    /// From source time zero to the end of the last picture, by the measured span.
+    fn picture_duration(&self) -> Option<Time> {
         let span = self.frame_span?;
         let (stream, video) = self.video()?;
-        let frame = video.average_rate.or(video.nominal_rate)?.frame_duration();
-        let end = span.last + frame - stream.start.unwrap_or(Time::ZERO);
-        (end > Time::ZERO).then_some((end, frame))
+        let rate = video.average_rate.or(video.nominal_rate);
+        let usual = rate.map(FrameRate::frame_duration);
+        let length = span.last_length(usual)?;
+        let start = stream.start.unwrap_or(Time::ZERO);
+        let end = span.last + length - start;
+        // The stream may end while the last picture is on screen, as a still cut short does,
+        // but not before it could be seen.
+        let seen = end - length
+            + length
+                .min(usual.unwrap_or(length))
+                .scale(Rational::new(1, 2));
+        let end = match stream.duration {
+            Some(declared) if declared >= seen => end.min(declared),
+            _ => end,
+        };
+        let end = rate.and_then(|r| whole_frames(end, r)).unwrap_or(end);
+        (end > Time::ZERO).then_some(end)
     }
+}
+
+/// The end of the frames of `rate` that `end` is a little short of: files round their
+/// timestamps, so that a number of pictures can measure less than as many frames, and the
+/// timeline, which counts whole ones, would leave out the last.
+fn whole_frames(end: Time, rate: FrameRate) -> Option<Time> {
+    let frames = end.seconds().checked_mul(rate.as_rational()).ok()?;
+    let whole = Rational::from_int(frames.round());
+    let short = whole.checked_sub(frames).ok()?;
+    if !short.is_positive() || short > Rational::new(1, 4) {
+        return None;
+    }
+    whole
+        .checked_div(rate.as_rational())
+        .ok()
+        .map(Time::from_seconds)
 }
 
 pub(crate) fn file_name_of(path: &Path) -> String {
@@ -179,7 +198,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use fc_core::{FrameRate, Rational};
+    use fc_core::{Rounding, TimeBase};
 
     use crate::test_support::video_desc;
 
@@ -201,7 +220,11 @@ mod tests {
     }
 
     fn span(first: Time, last: Time) -> Option<FrameSpan> {
-        Some(FrameSpan { first, last })
+        Some(FrameSpan {
+            first,
+            last,
+            last_duration: None,
+        })
     }
 
     #[test]
@@ -224,53 +247,77 @@ mod tests {
     }
 
     #[test]
-    fn clips_end_at_the_last_picture_when_the_container_runs_longer() {
+    fn clips_end_with_the_last_picture_whatever_the_file_declares() {
         let last = secs(47, 24);
+        let two = Some(secs(2, 1));
         // Like Matroska: the video declares no duration, the container's includes a longer
         // audio tail.
         let mut f = file(None);
         f.description.streams[0].duration = None;
         f.description.duration = Some(secs(5, 1));
-        assert_eq!(
-            f.duration(),
-            Some(secs(5, 1)),
-            "unmeasured: the container's"
-        );
+        let declared = Some(secs(5, 1));
+        assert_eq!(f.duration(), declared, "unmeasured: the container's");
         f.frame_span = span(Time::ZERO, last);
-        assert_eq!(
-            f.duration(),
-            Some(secs(2, 1)),
-            "to the end of the last picture"
-        );
-        // A video stream declaring too much is bounded the same way.
-        f.description.streams[0].duration = Some(secs(3, 1));
-        assert_eq!(f.duration(), Some(secs(2, 1)));
+        assert_eq!(f.duration(), two, "to the end of the last picture");
+        // A video stream declaring too much is bounded the same way, by however little; one
+        // cut without encoding declares too little.
+        for declared in [secs(3, 1), secs(49, 24), secs(481, 240), secs(45, 24)] {
+            f.description.streams[0].duration = Some(declared);
+            assert_eq!(f.duration(), two, "{declared} declared");
+        }
         // Source time zero is the stream's first presentation time.
         let start = secs(1, 2);
         f.description.streams[0].start = Some(start);
         f.frame_span = span(start, start + last);
-        assert_eq!(f.duration(), Some(secs(2, 1)));
+        assert_eq!(f.duration(), two);
         // Without a rate the last picture's length is unknown: the declared length stays.
-        crate::test_support::info_mut(&mut f.description).average_rate = None;
-        crate::test_support::info_mut(&mut f.description).nominal_rate = None;
-        assert_eq!(f.duration(), Some(secs(3, 1)));
+        let info = crate::test_support::info_mut(&mut f.description);
+        (info.average_rate, info.nominal_rate) = (None, None);
+        assert_eq!(f.duration(), Some(secs(45, 24)));
+        // No video: the container's.
+        f.description.streams.clear();
+        assert_eq!(f.duration(), declared);
     }
 
     #[test]
-    fn declared_durations_that_agree_with_the_pictures_stay() {
-        let two = secs(2, 1);
-        assert_eq!(file(None).duration(), Some(two));
-        assert_eq!(file(span(Time::ZERO, secs(47, 24))).duration(), Some(two));
-        // Within a frame either way (time bases and edit lists round them apart).
-        for declared in [secs(47, 24), two - secs(1, 480), two + secs(1, 24)] {
-            let mut f = file(span(Time::ZERO, secs(47, 24)));
+    fn the_last_picture_is_shown_as_long_as_the_file_says() {
+        let last = secs(47, 24);
+        let length = |shown: Time, declared: Time| {
+            let mut f = file(span(Time::ZERO, last));
+            f.frame_span.as_mut().unwrap().last_duration = Some(shown);
             f.description.streams[0].duration = Some(declared);
-            assert_eq!(f.duration(), Some(declared));
+            f.duration().unwrap()
+        };
+        // A still at the end, all of it or up to where the stream ends.
+        assert_eq!(length(secs(3, 1), last + secs(3, 1)), last + secs(3, 1));
+        assert_eq!(length(secs(3, 1), secs(4, 1)), secs(4, 1));
+        // Writers that don't know say next to nothing: it still gets its frame.
+        assert_eq!(length(secs(1, 90_000), last + secs(1, 90_000)), secs(2, 1));
+        assert_eq!(length(Time::ZERO, last), secs(2, 1));
+    }
+
+    #[test]
+    fn rounded_timestamps_cost_no_frame() {
+        // Milliseconds, as in Matroska.
+        for (rate, pictures) in [(30, 1), (30, 2), (30, 61), (60, 7), (120, 11)] {
+            let rate = FrameRate::new(rate, 1);
+            let ms = TimeBase::new(1, 1000);
+            let round = |t: Time| Time::from_ticks(t.to_ticks(ms, Rounding::Nearest), ms);
+            let mut f = file(span(Time::ZERO, round(rate.time_of_frame(pictures - 1))));
+            f.frame_span.as_mut().unwrap().last_duration = Some(round(rate.frame_duration()));
+            f.description.streams[0].duration = None;
+            crate::test_support::info_mut(&mut f.description).average_rate = Some(rate);
+            let frames = rate.frame_at(f.duration().unwrap(), Rounding::Down);
+            assert_eq!(frames, pictures, "{rate:?}");
         }
-        // No video: the container's.
-        let mut f = file(span(Time::ZERO, secs(47, 24)));
-        f.description.streams.clear();
-        assert_eq!(f.duration(), Some(two));
+        // Too far off to be rounding: variable rates end anywhere.
+        let mut f = file(span(Time::ZERO, secs(377, 200)));
+        f.description.streams[0].duration = None;
+        assert_eq!(f.duration(), Some(secs(377, 200) + secs(1, 24)));
+        // A damaged file can say anything.
+        let far = secs(i64::MAX / 4, 1);
+        f.frame_span = span(Time::ZERO, far);
+        assert!(f.duration() >= Some(far));
     }
 
     #[test]

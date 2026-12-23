@@ -27,9 +27,9 @@ use crate::identity::SourceIdentity;
 use crate::pairing::FrameSpan;
 
 /// Version of the probe record format. Bumping it moves the cache to a fresh folder.
-pub const PROBE_CACHE_FORMAT: u32 = 2;
+pub const PROBE_CACHE_FORMAT: u32 = 3;
 /// Subfolder of the cache directory for probe records.
-pub const PROBE_DIR: &str = "probe-v2";
+pub const PROBE_DIR: &str = "probe-v3";
 
 /// Every registered provider and its version, in registration order. Part of every cache key,
 /// so updating or adding a provider invalidates what it might probe differently.
@@ -648,6 +648,7 @@ mod tests {
         verified.frame_span = Some(crate::pairing::FrameSpan {
             first: fc_core::Time::ZERO,
             last: fc_core::Time::from_secs_int(5),
+            last_duration: Some(fc_core::Time::from_secs_int(1)),
         });
         ProbeCache::new(&dir).store(&verified).unwrap();
         assert_eq!(ProbeCache::new(&dir).load(&r.key), Some(verified.clone()));

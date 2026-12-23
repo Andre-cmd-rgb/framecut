@@ -911,10 +911,11 @@ fn spans_reach_the_last_frame_when_the_duration_is_unknown() {
     assert_eq!(span.last, fc_core::FrameRate::FPS_24.time_of_frame(47));
 }
 
-/// Like Matroska: the video stream declares no duration, and the container's includes a
-/// longer audio tail. Clips must end at the last picture, or an export would hold it frozen.
+/// Clips must end at the last picture, or an export would hold it frozen, whatever the file
+/// declares. First like Matroska: the video stream declares no duration, and the container's
+/// includes a longer audio tail.
 #[test]
-fn clips_end_at_the_last_picture_when_the_video_declares_no_duration() {
+fn clips_end_at_the_last_picture_whatever_the_file_declares() {
     let (folder, cache) = (TempDir::new("mkv-tail"), TempDir::new("cache"));
     let mut f = Fake::video(64, 36, 48).build();
     f.description.duration = Some(fc_core::Time::from_secs_int(5));
@@ -947,15 +948,29 @@ fn clips_end_at_the_last_picture_when_the_video_declares_no_duration() {
         assert_eq!(counters.opens(), 0, "no decoding");
     }
 
-    // A file whose video declares its own duration isn't read again.
-    let other = TempDir::new("mkv-own");
-    Fake::video(64, 36, 48).write(&other.join("clip.mkv"));
+    // What a video declares itself is no more to go by: a file cut without encoding holds a
+    // little less or more than it says.
+    let other = TempDir::new("cut");
+    let mut f = Fake::video(64, 36, 48).build();
+    f.description.streams[0].duration = Some(fc_core::FrameRate::FPS_24.time_of_frame(50));
+    f.write(&other.join("clip.mov"));
     let (registry, counters) = common::fake_registry_with_stream_times();
     let importer = Importer::new(registry, profiles, ProbeCache::new(cache.path()));
     let (mut catalog, mut ids) = (Catalog::new(), IdAllocator::new());
     import(&importer, &other, &on_battery(), &mut catalog, &mut ids);
     assert_eq!(catalog.entries().next().unwrap().duration(), Some(two));
-    assert_eq!(counters.stream_times(), 0);
+    assert_eq!((counters.stream_times(), counters.opens()), (1, 0));
+
+    // Of a file that was cut off, what is left is known without reading more.
+    let half = TempDir::new("cut-off");
+    let mut f = Fake::video(64, 36, 48).build();
+    f.description.streams[0].cut_off = Some(fc_core::Time::from_secs_int(1));
+    f.write(&half.join("clip.mov"));
+    let mut catalog = Catalog::new();
+    import(&importer, &half, &on_battery(), &mut catalog, &mut ids);
+    let one = Some(fc_core::Time::from_secs_int(1));
+    assert_eq!(catalog.entries().next().unwrap().duration(), one);
+    assert_eq!(counters.stream_times(), 1);
 }
 
 #[test]
@@ -978,8 +993,8 @@ fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     assert_eq!(counters.opens(), 0, "no video decoding needed");
     assert_eq!(
         counters.stream_times(),
-        2,
-        "original and proxy of the one metadata-matching clip"
+        3 + 1,
+        "the originals with pictures, and the proxy of the one metadata-matching clip"
     );
     // The clip arrived already verified on its Clip event, without waiting for a Verified event.
     assert!(
@@ -1014,7 +1029,8 @@ fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     assert_eq!(counters2.stream_times(), 0);
     assert_eq!(counters2.opens(), 0);
 
-    // OnDemand policy still skips even packet-timestamp verification during import.
+    // OnDemand policy still skips even packet-timestamp verification during import: only the
+    // originals are read, for their length.
     let cache2 = TempDir::new("cache-ondemand");
     let (registry3, counters3) = common::fake_registry_with_stream_times();
     let importer3 = Importer::new(registry3, profiles, ProbeCache::new(cache2.path()));
@@ -1031,7 +1047,7 @@ fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     for e in job.wait() {
         cat3.apply(&e, &mut ids3);
     }
-    assert_eq!(counters3.stream_times(), 0);
+    assert_eq!(counters3.stream_times(), 3);
     assert_eq!(counters3.opens(), 0);
     assert_eq!(
         cat3.needs_verification(),
