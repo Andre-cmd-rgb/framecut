@@ -32,6 +32,9 @@ pub enum Shape {
     Reversals,
     /// Fast at first, then slower and slower until the picture wanted is found.
     Homing,
+    /// A press somewhere else on the timeline, and dragging from there at once, at four times
+    /// real time. The others start from the picture under the playhead.
+    Press,
 }
 
 impl Shape {
@@ -44,6 +47,8 @@ impl Shape {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Drag {
     pub shape: Shape,
+    /// Where the playhead is when it begins.
+    pub start: i64,
     /// The timeline frame at each tick; `None` while the pointer stays on the frame before.
     pub ticks: Vec<Option<i64>>,
 }
@@ -71,7 +76,7 @@ pub fn plan(frames: i64, rate: FrameRate, seed: u64) -> Vec<Drag> {
         } else {
             last - rng.range(0, free)
         };
-        let mut before = None;
+        let mut before = Some(start);
         let ticks = offsets
             .iter()
             .map(|o| {
@@ -81,7 +86,11 @@ pub fn plan(frames: i64, rate: FrameRate, seed: u64) -> Vec<Drag> {
                 moved.then_some(f)
             })
             .collect();
-        drags.push(Drag { shape, ticks });
+        drags.push(Drag {
+            shape,
+            start,
+            ticks,
+        });
     };
     for speed in SPEEDS {
         for signed in [speed, -speed] {
@@ -106,6 +115,7 @@ pub fn plan(frames: i64, rate: FrameRate, seed: u64) -> Vec<Drag> {
         // Half the speed every ten ticks: 32x down to 0.5x.
         let homing: Vec<f64> = (0..70).map(|k| 32.0 * 0.5f64.powi(k / 10) * dir).collect();
         add(Shape::Homing, &homing, dir > 0.0);
+        add(Shape::Press, &[4.0 * dir; TICKS], dir > 0.0);
     }
     for i in (1..drags.len()).rev() {
         let j = rng.range(0, i as i64) as usize;
@@ -328,6 +338,7 @@ pub struct DragReport {
     pub stop_and_go: DragStats,
     pub reversals: DragStats,
     pub homing: DragStats,
+    pub press: DragStats,
     pub failures: Vec<String>,
 }
 
@@ -359,6 +370,7 @@ pub fn report(runs: &[DragRun]) -> DragReport {
         stop_and_go: of(&|s| s == Shape::StopAndGo),
         reversals: of(&|s| s == Shape::Reversals),
         homing: of(&|s| s == Shape::Homing),
+        press: of(&|s| s == Shape::Press),
         failures,
     }
 }
@@ -406,11 +418,11 @@ mod tests {
         let a = plan(2700, rate, 1);
         assert_eq!(a, plan(2700, rate, 1));
         assert_ne!(a, plan(2700, rate, 2));
-        assert_eq!(a.len(), SPEEDS.len() * 2 + 6);
+        assert_eq!(a.len(), SPEEDS.len() * 2 + 8);
         for d in &a {
             let targets: Vec<i64> = d.ticks.iter().flatten().copied().collect();
             assert!(targets.iter().all(|t| (0..2700).contains(t)), "{d:?}");
-            assert!(d.ticks[0].is_some());
+            assert!(!targets.is_empty() && (0..2700).contains(&d.start));
             // A pointer that stays on a frame sends nothing.
             assert!(targets.windows(2).all(|w| w[0] != w[1]), "{d:?}");
             if d.shape.one_way() {

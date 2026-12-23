@@ -16,7 +16,7 @@ use fc_power::{PowerMonitor, PreviewCeiling, ProfileKind, UserOverride};
 use fc_timeline::Sequence;
 
 use crate::check::top_file;
-use crate::drags::{self, DragRun, Place, Shown};
+use crate::drags::{self, DragRun, Place, Shape, Shown};
 use crate::screen::{Drawn, Recorder, Screen, cpu_seconds};
 use crate::script::Script;
 use crate::scrub::{self, GestureRun, ScrubReport, SeekRun};
@@ -380,13 +380,27 @@ fn run_inner(args: &Args) -> Result<i32, String> {
     let mut on_screen = recorder.take().last().and_then(|d| places.drawn(d));
     let mut drag_runs = Vec::new();
     for d in &drags::plan(frames, rate, args.seed) {
+        let press = d.shape == Shape::Press;
+        if !press {
+            let id = request(&engine, at(d.start), None);
+            shows.wait(PATIENCE, || done(id));
+            screen.held()?;
+            std::thread::sleep(Duration::from_millis(150));
+            on_screen = recorder
+                .take()
+                .last()
+                .map_or(on_screen, |d| places.drawn(d));
+        }
         engine.reset_interactions();
         let cpu0 = cpu_seconds();
         let begin = Instant::now();
         let ms = |at: Instant| at.saturating_duration_since(begin).as_secs_f64() * 1000.0;
         let tick = |k: usize| begin + Duration::from_secs(1) * k as u32 / drags::HZ;
-        let mut moves = Vec::new();
-        let mut last = 0;
+        let mut moves = vec![(0.0, places.playhead(d.start))];
+        let mut last = d.start;
+        if press {
+            request(&engine, at(d.start), None);
+        }
         for (k, target) in d.ticks.iter().enumerate() {
             sleep_until(tick(k));
             if let Some(f) = *target {
@@ -539,6 +553,7 @@ fn print_report(r: &ScrubReport) {
     drag("  stop and go", &d.stop_and_go);
     drag("  reversals", &d.reversals);
     drag("  homing in", &d.homing);
+    drag("  press and drag", &d.press);
     eprintln!("{:.0} s in all", r.wall_seconds);
 }
 
