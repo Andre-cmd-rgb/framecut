@@ -392,7 +392,10 @@ fn a_keyframe_that_does_not_decode_makes_the_drag_exact() {
     drag(&r, 1040);
     put_off(&r);
     let id = drag(&r, 1070);
-    exact(&r, id, 1070);
+    let i = exact(&r, id, 1070);
+    // That answers it, and nothing else later.
+    assert!(i.decoded_ms.is_some(), "{i:?}");
+    assert_eq!(r.engine.shared.lock().request, None);
     // It isn't tried again.
     for frame in [1370, 1670, 1970] {
         exact(&r, drag(&r, frame), frame);

@@ -720,8 +720,9 @@ impl<'a> Decoder<'a> {
                 outcome.is_err() || lost.is_some() || job.control.is_cancelled() || st.shutdown;
             let inflight = st.inflight.take();
             // Pictures near the ones wanted leave the request to the exact ones, also when the
-            // drag ended before they were there.
-            let rough = near || inflight.is_some_and(|f| f.near);
+            // drag ended before they were there. Exact ones that came instead, as the file has
+            // no usable keyframes, answer it.
+            let rough = near || (cancelled && inflight.is_some_and(|f| f.near));
             let unanswered = rough && st.run == job.run && st.still_pending;
             if unanswered && st.request.is_none() {
                 st.request = job.request;
