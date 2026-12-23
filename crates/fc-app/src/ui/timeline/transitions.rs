@@ -175,7 +175,18 @@ impl Workspace {
             at,
             linked,
         );
-        let plan = self.with_names(cx, |names| plan_add(names, &cuts, &kind, linked));
+        self.add_transition_to(&cuts, kind, cx);
+    }
+
+    /// Adds a `kind` transition to `cuts`, as far as their clips allow.
+    pub(super) fn add_transition_to(
+        &mut self,
+        cuts: &[ClipId],
+        kind: TransitionKind,
+        cx: &mut Context<Self>,
+    ) {
+        let linked = self.tl.linked;
+        let plan = self.with_names(cx, |names| plan_add(names, cuts, &kind, linked));
         self.carry_out(plan, cx);
     }
 
@@ -198,20 +209,14 @@ impl Workspace {
     fn carry_out(&mut self, plan: Result<Plan, Refusal>, cx: &mut Context<Self>) {
         let plan = match plan {
             Ok(plan) => plan,
-            Err(Refusal::NoCut) => {
-                return self.show_message(
-                    "Select a cut or put the playhead near one to add a transition.",
-                    true,
-                    cx,
-                );
-            }
-            Err(Refusal::Exists(id)) => {
-                self.select_transition(id, cx);
-                return self.show_message("That cut already has a transition.", false, cx);
-            }
-            Err(Refusal::NoFrames { text, cuts }) => {
-                self.show_message(text, true, cx);
-                self.mark_refused(cuts);
+            Err(refusal) => {
+                let exists = matches!(refusal, Refusal::Exists(_));
+                self.show_message(refusal.text().to_string(), !exists, cx);
+                match refusal {
+                    Refusal::NoCut => {}
+                    Refusal::Exists(id) => self.select_transition(id, cx),
+                    Refusal::NoFrames { cuts, .. } => self.mark_refused(cuts),
+                }
                 return;
             }
         };

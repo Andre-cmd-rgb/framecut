@@ -2,7 +2,7 @@
 //! rules for filling a place-and-date title from the clip underneath. The inspector's Title
 //! tab is in `ui/title_tab.rs`.
 
-use fc_catalog::CalendarDate;
+use fc_catalog::{CalendarDate, Location};
 use fc_core::{ClipId, FrameRate, Rounding, Time, TrackId};
 use fc_timeline::{Clip, Edit, Generator, MediaRef, Placement, Sequence, TrackKind};
 use fc_titles::{FORMAT_VERSION, Template, TitleLine, TitleSpec};
@@ -28,6 +28,34 @@ pub const TEMPLATES: [Template; 3] = [
     Template::LowerThird,
     Template::PlaceAndDate,
 ];
+
+/// What is made here rather than from a file: a title of a template, or a solid color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Graphic {
+    Title(Template),
+    SolidColor,
+}
+
+impl Graphic {
+    /// How long a new one lasts.
+    pub fn seconds(&self) -> i64 {
+        match self {
+            Graphic::Title(_) => TITLE_SECONDS,
+            Graphic::SolidColor => COLOR_SECONDS,
+        }
+    }
+}
+
+/// The track a new title or solid color goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Onto {
+    /// The lowest with room (see [`free_track`]), or a new one when none has.
+    Free,
+    /// This one, whatever is there.
+    Track(TrackId),
+    /// A new one over all others.
+    NewTrack,
+}
 
 /// What the inspector can do with a title clip.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,16 +165,27 @@ pub fn free_track(seq: &Sequence, at: Time, duration: Time) -> Option<TrackId> {
 }
 
 /// `seconds` in whole frames of `rate`.
-fn whole_frames(rate: FrameRate, seconds: i64) -> Time {
+pub fn whole_frames(rate: FrameRate, seconds: i64) -> Time {
     let frames = rate.frame_at(Time::from_secs_int(seconds), Rounding::Nearest);
     rate.time_of_frame(frames.max(1))
 }
 
-/// Places `generator` at `at` for `duration`, on a new top track when none has room. Either
-/// way it is one undo step.
-pub fn placement(seq: &Sequence, at: Time, generator: Generator, duration: Time) -> Edit {
+/// Places `generator` at `at` for `duration`, over what is there. One undo step, also when it
+/// needs a new track.
+pub fn placement(
+    seq: &Sequence,
+    onto: Onto,
+    at: Time,
+    generator: Generator,
+    duration: Time,
+) -> Edit {
     let placement = Placement::Overwrite(at);
-    match free_track(seq, at, duration) {
+    let track = match onto {
+        Onto::Free => free_track(seq, at, duration),
+        Onto::Track(track) => Some(track),
+        Onto::NewTrack => None,
+    };
+    match track {
         Some(track) => Edit::PlaceGenerator {
             tracks: vec![track],
             placement,
@@ -169,6 +208,7 @@ fn placed(
     seq: &Sequence,
     media: &[MediaRef],
     new_rate: Option<FrameRate>,
+    onto: Onto,
     at: Time,
     generator: Generator,
     seconds: i64,
@@ -179,7 +219,7 @@ fn placed(
     // One that can't move is refused with the edit, which says why.
     let moved = new_rate.and_then(|rate| seq.at_frame_rate(rate, media).ok());
     let seq = moved.as_ref().unwrap_or(seq);
-    let clip = placement(seq, at, generator, whole_frames(rate, seconds));
+    let clip = placement(seq, onto, at, generator, whole_frames(rate, seconds));
     one_step(first.into_iter().chain([clip]).collect())
 }
 
@@ -216,6 +256,17 @@ pub fn date_text(date: CalendarDate) -> String {
     ];
     let month = MONTHS[usize::from(date.month().clamp(1, 12)) - 1];
     format!("{} {month} {}", date.day(), date.year())
+}
+
+/// `31.51° N, 9.76° W`: a position to about a kilometer, for a place without a name yet.
+pub fn coordinates_text(at: Location) -> String {
+    let angle = |degrees: f64, positive, negative| {
+        let hundredths = (degrees * 100.0).round();
+        let side = if hundredths < 0.0 { negative } else { positive };
+        format!("{:.2}\u{b0} {side}", hundredths.abs() / 100.0)
+    };
+    let (ns, ew) = (angle(at.latitude, 'N', 'S'), angle(at.longitude, 'E', 'W'));
+    format!("{ns}, {ew}")
 }
 
 /// The place written on another place-and-date title whose clip was recorded on `date`: the
@@ -311,21 +362,51 @@ impl Workspace {
         }
     }
 
-    /// Adds `generator` at `at` (see [`placement`]), selects it and shows it on the
-    /// Edit page.
-    fn add_generator(
-        &mut self,
+    /// The edit that puts a new `what` at `at`, one undo step, and the rate it gives an empty
+    /// timeline with the clip that is from (see [`placed`]). A title starts with its text.
+    pub(crate) fn graphic_edit(
+        &self,
+        what: &Graphic,
+        onto: Onto,
         at: Time,
-        generator: Generator,
-        seconds: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<ClipId> {
+    ) -> Option<(Edit, Option<(FrameRate, String)>)> {
+        let seq = self.sequence();
+        let generator = match what {
+            Graphic::SolidColor => solid_generator(NEW_COLOR),
+            Graphic::Title(template) => {
+                let length = whole_frames(seq.frame_rate(), what.seconds());
+                let track = match onto {
+                    Onto::Free => free_track(seq, at, length),
+                    Onto::Track(track) => Some(track),
+                    Onto::NewTrack => None,
+                };
+                let fill = self.title_fill(None, track, at);
+                title_generator(&new_title(template.clone(), &fill))
+            }
+        };
         let first = self.rate_from_first(&[]);
         let new_rate = first.as_ref().map(|(rate, _)| *rate);
         let media = self.project.media();
-        let edit = placed(self.sequence(), media, new_rate, at, generator, seconds)?;
-        let clip = *self.apply_edit(edit, cx)?.clips.first()?;
+        let edit = placed(seq, media, new_rate, onto, at, generator, what.seconds())?;
+        Some((edit, first))
+    }
+
+    /// Adds a new `what`, selects it and shows it in the inspector, a title with its text
+    /// ready to be typed. Returns whether the project took it.
+    pub(crate) fn add_graphic(
+        &mut self,
+        what: &Graphic,
+        onto: Onto,
+        at: Time,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((edit, first)) = self.graphic_edit(what, onto, at) else {
+            return false;
+        };
+        let added = self.apply_edit(edit, cx);
+        let Some(clip) = added.and_then(|created| created.clips.first().copied()) else {
+            return false;
+        };
         if let Some((rate, like)) = first {
             let rate = crate::timecode::rate_label(rate);
             self.show_message(
@@ -338,47 +419,45 @@ impl Workspace {
                 self.seek_timeline(start, cx);
             }
         }
-        self.set_page(Page::Edit, window, cx);
         self.set_viewer_mode(ViewerMode::Timeline, cx);
         self.selection = TimelineSelection::clips_from(vec![clip]);
         if !self.layout.inspector_open {
             self.layout.inspector_open = true;
             self.save_settings();
         }
+        match what {
+            Graphic::Title(_) => {
+                self.inspector_tab = InspectorTab::Title;
+                self.title.focus_text();
+            }
+            Graphic::SolidColor => self.inspector_tab = InspectorTab::Cut,
+        }
         cx.notify();
-        Some(clip)
+        true
     }
 
-    fn add_title_of(&mut self, template: Template, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a new `what` at the playhead and shows it on the Edit page.
+    fn add_at_playhead(&mut self, what: Graphic, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.live_time(ViewerMode::Timeline);
-        let seq = self.sequence();
-        let track = free_track(seq, at, whole_frames(seq.frame_rate(), TITLE_SECONDS));
-        let spec = new_title(template, &self.title_fill(None, track, at));
-        let added = self.add_generator(at, title_generator(&spec), TITLE_SECONDS, window, cx);
-        if added.is_some() {
-            self.inspector_tab = InspectorTab::Title;
-            self.title.focus_text();
+        if self.add_graphic(&what, Onto::Free, at, cx) {
+            self.set_page(Page::Edit, window, cx);
         }
     }
 
     pub fn add_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_title_of(Template::CenteredTitle, window, cx);
+        self.add_at_playhead(Graphic::Title(Template::CenteredTitle), window, cx);
     }
 
     pub fn add_lower_third(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_title_of(Template::LowerThird, window, cx);
+        self.add_at_playhead(Graphic::Title(Template::LowerThird), window, cx);
     }
 
     pub fn add_place_and_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_title_of(Template::PlaceAndDate, window, cx);
+        self.add_at_playhead(Graphic::Title(Template::PlaceAndDate), window, cx);
     }
 
     pub fn add_solid_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.live_time(ViewerMode::Timeline);
-        let added = self.add_generator(at, solid_generator(NEW_COLOR), COLOR_SECONDS, window, cx);
-        if added.is_some() {
-            self.inspector_tab = InspectorTab::Cut;
-        }
+        self.add_at_playhead(Graphic::SolidColor, window, cx);
     }
 }
 
@@ -429,6 +508,7 @@ mod tests {
     fn add(project: &mut Project, at: i64, spec: &TitleSpec) -> ClipId {
         let edit = placement(
             project.sequence(0).unwrap(),
+            Onto::Free,
             secs(at),
             title_generator(spec),
             secs(4),
@@ -446,6 +526,20 @@ mod tests {
             .unwrap()
             .tracks_of(TrackKind::Video)
             .count()
+    }
+
+    #[test]
+    fn coordinates_name_their_sides() {
+        let text = |latitude, longitude| {
+            coordinates_text(Location {
+                latitude,
+                longitude,
+            })
+        };
+        assert_eq!(text(31.5085, -9.7595), "31.51\u{b0} N, 9.76\u{b0} W");
+        assert_eq!(text(-33.8568, 151.2153), "33.86\u{b0} S, 151.22\u{b0} E");
+        // What rounds to zero is on no side of it, not on the negative one.
+        assert_eq!(text(-0.001, -0.004), "0.00\u{b0} N, 0.00\u{b0} E");
     }
 
     #[test]
@@ -561,6 +655,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_dropped_title_goes_where_it_was_dropped() {
+        let (mut project, v1, _) = project();
+        let put = |project: &mut Project, onto, at| {
+            let seq = project.sequence(0).unwrap();
+            let edit = placement(seq, onto, secs(at), title_generator(&title("A")), secs(4));
+            project.apply(0, edit).unwrap().clips[0]
+        };
+        let track = |project: &Project, clip| {
+            let seq = project.sequence(0).unwrap();
+            seq.track_of(clip).unwrap().id()
+        };
+        // On the footage, which gives way, though a new track would have room.
+        let a = put(&mut project, Onto::Track(v1), 2);
+        assert_eq!(track(&project, a), v1);
+        assert_eq!(video_tracks(&project), 1);
+        let seq = project.sequence(0).unwrap();
+        assert_eq!(seq.track(v1).unwrap().clips().len(), 3);
+        // On a new track over all others, though the one below has room; one undo step.
+        let b = put(&mut project, Onto::NewTrack, 0);
+        let c = put(&mut project, Onto::NewTrack, 5);
+        assert_eq!(video_tracks(&project), 3);
+        let seq = project.sequence(0).unwrap();
+        let top = seq.tracks_of(TrackKind::Video).last().unwrap().id();
+        assert_eq!(track(&project, c), top);
+        assert_ne!(track(&project, b), top);
+        assert!(project.undo());
+        assert_eq!(video_tracks(&project), 2);
+    }
+
     /// A film that starts with a title card is timed like its footage from the start.
     #[test]
     fn a_title_placed_first_takes_the_rate_of_the_footage() {
@@ -569,7 +693,7 @@ mod tests {
         let main = project.add_sequence("Main", FrameRate::FPS_24);
         let seq = project.sequence(main).unwrap();
         let card = title_generator(&new_title(Template::CenteredTitle, &Fill::default()));
-        let edit = placed(seq, &[], Some(ntsc), secs(1), card.clone(), 4).unwrap();
+        let edit = placed(seq, &[], Some(ntsc), Onto::Free, secs(1), card.clone(), 4).unwrap();
         let made = project.apply(main, edit).unwrap();
         let seq = project.sequence(main).unwrap();
         assert_eq!(seq.frame_rate(), ntsc);
@@ -580,7 +704,7 @@ mod tests {
         assert_eq!(project.undo_label(), Some("Add title"));
         // The next one keeps it.
         let seq = project.sequence(main).unwrap();
-        let edit = placed(seq, &[], None, secs(0), card, 1).unwrap();
+        let edit = placed(seq, &[], None, Onto::Free, secs(0), card, 1).unwrap();
         assert!(!matches!(edit, Edit::Batch { .. }));
         assert!(project.undo() && project.undo_label().is_none());
         assert_eq!(
@@ -599,7 +723,15 @@ mod tests {
             assert_eq!(project.sequence(main).unwrap().frame_rate(), old);
             let card = || title_generator(&new_title(Template::CenteredTitle, &Fill::default()));
             let add = |p: &mut Project, rate, at, seconds| {
-                let edit = placed(p.sequence(main).unwrap(), &[], rate, at, card(), seconds);
+                let edit = placed(
+                    p.sequence(main).unwrap(),
+                    &[],
+                    rate,
+                    Onto::Free,
+                    at,
+                    card(),
+                    seconds,
+                );
                 p.apply(main, edit.unwrap()).unwrap().clips[0]
             };
             let end = old.time_of_frame(gap);

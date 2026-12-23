@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time};
-use fc_media::{GpuDevice, ProviderRegistry};
+use fc_media::{DecodePath, FallbackCause, GpuDevice, ProviderRegistry};
 use fc_playback::grade::GradeParams;
 use fc_playback::plan::{FramePlan, Target};
 use fc_playback::trace::SeekIntent;
@@ -48,8 +48,10 @@ pub enum Shown {
     Graphics,
     /// The topmost file's frame, with whatever is over and under it.
     Frame {
-        /// Decoded to a GPU surface (hardware decode) rather than CPU planes.
+        /// Decoded by the GPU rather than on the CPU.
         gpu: bool,
+        /// Why not by the GPU, or why its frames were copied through memory.
+        fallback: Option<FallbackCause>,
         width: u32,
         height: u32,
     },
@@ -61,7 +63,8 @@ impl Shown {
             Some(picture) => {
                 let frame = picture.frame.frame();
                 Shown::Frame {
-                    gpu: frame.is_gpu(),
+                    gpu: matches!(picture.decoded.path, DecodePath::Hardware { .. }),
+                    fallback: picture.decoded.fallback_reason.as_ref().map(|f| f.cause),
                     width: frame.visible.width,
                     height: frame.visible.height,
                 }

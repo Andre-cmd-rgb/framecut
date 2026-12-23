@@ -21,6 +21,8 @@ pub struct Layout {
     pub media_width: f32,
     pub inspector_width: f32,
     pub timeline_height: f32,
+    /// The timeline's track headers: ID, name and buttons.
+    pub track_header_width: f32,
     pub media_open: bool,
     pub inspector_open: bool,
 }
@@ -31,6 +33,7 @@ impl Default for Layout {
             media_width: 260.0,
             inspector_width: 290.0,
             timeline_height: 300.0,
+            track_header_width: 164.0,
             media_open: true,
             inspector_open: true,
         }
@@ -41,6 +44,8 @@ pub const MIN_SIDE_PANEL: f32 = 180.0;
 /// The inspector holds the grade sliders, which need room for a label, a track and a value.
 pub const MIN_INSPECTOR: f32 = 240.0;
 pub const MIN_TIMELINE: f32 = 140.0;
+/// Room for an audio track's ID and its three buttons, and for a long name beside them.
+pub const TRACK_HEADER: std::ops::RangeInclusive<f32> = 116.0..=260.0;
 /// The viewer keeps at least this much of the window.
 pub const MIN_VIEWER_WIDTH: f32 = 320.0;
 pub const MIN_VIEWER_HEIGHT: f32 = 180.0;
@@ -54,6 +59,10 @@ impl Layout {
         self.media_width = sanitize(self.media_width, d.media_width);
         self.inspector_width = sanitize(self.inspector_width, d.inspector_width);
         self.timeline_height = sanitize(self.timeline_height, d.timeline_height);
+        // Whole pixels keep the line next to the headers crisp.
+        self.track_header_width = sanitize(self.track_header_width, d.track_header_width)
+            .round()
+            .clamp(*TRACK_HEADER.start(), *TRACK_HEADER.end());
 
         let side_room = (width - MIN_VIEWER_WIDTH).max(2.0 * MIN_SIDE_PANEL);
         self.media_width = self.media_width.clamp(MIN_SIDE_PANEL, side_room / 2.0);
@@ -145,6 +154,7 @@ mod tests {
         let mut s = Settings::default();
         s.layout.media_width = 333.0;
         s.layout.inspector_open = false;
+        s.layout.track_header_width = 210.0;
         s.safe_guides = false;
         s.export = crate::delivery::ExportChoices {
             folder: Some(PathBuf::from("films")),
@@ -164,6 +174,7 @@ mod tests {
             serde_json::from_str(r#"{"layout":{"timeline_height":222},"future":1}"#).unwrap();
         assert_eq!(partial.layout.timeline_height, 222.0);
         assert_eq!(partial.layout.media_width, Layout::default().media_width);
+        assert_eq!(partial.layout.track_header_width, 164.0);
         assert!(partial.waveforms, "on unless the user turned them off");
         assert!(partial.safe_guides);
 
@@ -191,5 +202,20 @@ mod tests {
         assert_eq!(tiny.timeline_height, MIN_TIMELINE);
         assert_eq!(tiny.media_width, MIN_SIDE_PANEL);
         assert_eq!(tiny.inspector_width, MIN_INSPECTOR);
+    }
+
+    #[test]
+    fn track_headers_keep_room_for_their_buttons() {
+        let clamped = |track_header_width| {
+            let layout = Layout {
+                track_header_width,
+                ..Layout::default()
+            };
+            layout.clamped(1400.0, 800.0).track_header_width
+        };
+        assert_eq!(clamped(40.0), 116.0);
+        assert_eq!(clamped(900.0), 260.0);
+        assert_eq!(clamped(199.6), 200.0, "whole pixels");
+        assert_eq!(clamped(f32::NAN), 164.0);
     }
 }

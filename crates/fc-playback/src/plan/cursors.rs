@@ -227,7 +227,7 @@ impl RunCursor {
         &mut self,
         t: Time,
         control: &DecodeControl,
-        passed: &mut dyn FnMut(VideoFrame, Time),
+        passed: &mut dyn FnMut(VideoFrame, Time, &Arc<VideoSessionInfo>),
     ) -> (Result<Option<VideoFrame>, MediaError>, CursorStats) {
         let result = self.cursor.frame_at_with(t, control, passed);
         let stats = self.cursor.take_stats();
@@ -250,7 +250,7 @@ impl RunCursor {
     }
 
     /// How the session decodes, for reports.
-    pub fn info(&self) -> &VideoSessionInfo {
+    pub fn info(&self) -> &Arc<VideoSessionInfo> {
         self.cursor.info()
     }
 
@@ -299,12 +299,12 @@ impl RunCursor {
             return Err(PictureError::Full);
         }
         let source = self.source;
-        let (answer, stats) = self.frame_at(wanted, control, &mut |frame, until| {
+        let (answer, stats) = self.frame_at(wanted, control, &mut |frame, until, how| {
             if !frame.is_gpu() {
-                history.keep(source, &frame, Some(until));
+                history.keep(source, &frame, Some(until), how);
             } else if history.is_on() && share.make_room(1, frames, history) {
                 let (lease, _) = frames.picture(frame, source, share.owner);
-                history.keep_surface(source, lease, share.owner, Some(until));
+                history.keep_surface(source, lease, share.owner, Some(until), how);
             }
         });
         report.add(stats);
@@ -317,11 +317,17 @@ impl RunCursor {
         // The decoder knows the frame after it by now, or that there is none.
         let until = self.cursor.shows_until();
         if !frame.is_gpu() {
-            history.keep(source, &frame, until);
+            history.keep(source, &frame, until, self.cursor.info());
         }
         let (lease, key) = frames.picture(frame, source, share.owner);
         if lease.frame().is_gpu() && share.make_room(0, frames, history) {
-            history.keep_surface(source, lease.clone(), share.owner, until);
+            history.keep_surface(
+                source,
+                lease.clone(),
+                share.owner,
+                until,
+                self.cursor.info(),
+            );
         }
         self.held = Some((lease.clone(), key));
         Ok(Some((lease, key)))
@@ -914,6 +920,7 @@ impl CursorPool {
                         frame,
                         rotation: source.resolved.rotation,
                         pixel_aspect: source.resolved.pixel_aspect,
+                        decoded: Arc::clone(cursor.info()),
                     });
                 }
                 Ok(None) => return Err(RunError::NoFrame),
@@ -1242,7 +1249,7 @@ impl CursorPool {
         if first && let Some(cursor) = session.and_then(|s| s.cursor.as_ref()) {
             report.label = Some(Arc::clone(cursor.label()));
         }
-        let until = found.until;
+        let (until, decoded) = (found.until, Arc::clone(found.decoded));
         let (frame, key) = self.frames.picture(found.frame.clone(), source.id, owner);
         report.bracket(first, request.wanted_pts, key.pts, until);
         Some(Picture {
@@ -1251,6 +1258,7 @@ impl CursorPool {
             frame,
             rotation: source.resolved.rotation,
             pixel_aspect: source.resolved.pixel_aspect,
+            decoded,
         })
     }
 
@@ -1596,7 +1604,7 @@ pub fn open_run(
         };
         check()?;
         cursor.forget();
-        let (answer, _) = cursor.frame_at(at, &control, &mut |_, _| {});
+        let (answer, _) = cursor.frame_at(at, &control, &mut |_, _, _| {});
         if answer?.is_none() {
             return Err(MediaError::Unsupported("no frame to prepare".into()));
         }

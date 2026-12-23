@@ -20,8 +20,8 @@ use crate::ui::focus::Control;
 use crate::ui::inspector::{SECTION_BUTTON, note, section, section_with};
 use crate::ui::value_field::ValueKey;
 use crate::ui::{
-    TEXT_SMALL, TEXT_XS, button, checkbox, command_tooltip, icon_button, segment, segmented,
-    tooltip,
+    TEXT_SMALL, TEXT_XS, accent_text_button, button, checkbox, command_tooltip, icon_button,
+    segment, segmented, tooltip,
 };
 use crate::workspace::Workspace;
 
@@ -195,6 +195,30 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.refill_title(w, cx)))
                 .into_any_element()
         });
+        // Where the camera was, offered under the place.
+        let mut recorded_at = place_and_date
+            .then(|| self.recorded_at(clip, spec))
+            .flatten()
+            .map(|place| {
+                let label = format!("Recorded at {place}");
+                let choice = Choice::Place(place);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(ROW_LABEL_W + 8.))
+                    .child(hint(label, theme).min_w_0())
+                    .child(
+                        accent_text_button("title-use-place", "Use", theme)
+                            .h(px(20.))
+                            .px_1()
+                            .text_size(px(TEXT_XS))
+                            .aria_label("Use the coordinates as the place")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_for_title(&choice, cx)
+                            })),
+                    )
+            });
         // A row just emptied keeps its field until the keyboard leaves it.
         let rows = row_count(spec).max(self.title.rows());
         let mut text = section_with("Text", refill, theme);
@@ -245,6 +269,9 @@ impl Workspace {
                     )
                     .child(self.render_value_field(ValueKey::TitleSize(row), window, theme, cx)),
             );
+            if row == 0 {
+                text = text.children(recorded_at.take());
+            }
         }
         let note = place_and_date
             .then(|| self.date_note(clip, spec))

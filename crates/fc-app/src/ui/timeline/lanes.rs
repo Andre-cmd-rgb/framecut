@@ -298,6 +298,17 @@ fn frames_f64(time: Time, rate: FrameRate) -> f64 {
     (time.seconds() * rate.as_rational()).to_f64()
 }
 
+/// What a clip is called: a title or a color by what it shows, others by their file in `names`.
+fn clip_names(clip: &Clip, names: &HashMap<MediaId, String>) -> NameForms {
+    if let Some(generator) = &clip.generator {
+        return whole_name(&crate::titles::generator_name(generator));
+    }
+    match names.get(&clip.media) {
+        Some(name) => name_forms(name),
+        None => name_forms(&clip.media.to_string()),
+    }
+}
+
 /// The tracks of `seq` top to bottom: the highest video track first, then A1, A2...
 pub(super) fn top_to_bottom(seq: &Sequence) -> impl Iterator<Item = &Track> {
     let video: Vec<_> = seq.tracks_of(TrackKind::Video).collect();
@@ -328,14 +339,8 @@ impl LaneCache {
             .base
             .take()
             .filter(|b| !renamed && b.frame_rate() == seq.frame_rate());
-        let tracks: Vec<Rc<LaneTrack>> = self.lanes(before.as_ref(), seq, |c| {
-            if let Some(generator) = &c.generator {
-                return whole_name(&crate::titles::generator_name(generator));
-            }
-            names
-                .get(&c.media)
-                .map_or_else(|| name_forms(&c.media.to_string()), |n| name_forms(n))
-        });
+        let tracks: Vec<Rc<LaneTrack>> =
+            self.lanes(before.as_ref(), seq, |c| clip_names(c, &names));
         let same = before.is_some()
             && tracks.len() == self.tracks.len()
             && tracks
@@ -400,11 +405,11 @@ impl LaneCache {
 
     /// The tracks as an edit of `base` (the sequence this was built from) would leave them in
     /// `edited`. An edit copies only the tracks it changes, so the others are taken as they
-    /// are, and names come from here.
+    /// are. A clip it adds, or cuts off another, has its name already.
     pub(super) fn preview(&self, base: &Sequence, edited: &Sequence) -> Vec<Rc<LaneTrack>> {
         self.lanes(Some(base), edited, |c| {
             self.clip(c.id).map_or_else(
-                || name_forms(""),
+                || clip_names(c, &self.names),
                 |known| (known.names.clone(), known.name_chars),
             )
         })
@@ -518,6 +523,29 @@ mod tests {
         for (a, b) in new.clips.iter().zip(&old.clips) {
             assert_eq!((a.id, &a.names), (b.id, &b.names));
         }
+    }
+
+    /// A title held over a clip is shown with its name, and so is what it cuts off the clip.
+    #[test]
+    fn a_preview_names_the_clips_it_adds() {
+        let d = crate::demo::demo();
+        let seq = d.project.sequence(0).unwrap();
+        let cache = LaneCache::build(seq, crate::names::media_names(&d.media, &d.project));
+        let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
+        let (under, second) = (&v1.clips()[0], Time::from_secs_int(1));
+        let edit = crate::titles::placement(
+            seq,
+            crate::titles::Onto::Track(v1.id()),
+            under.timeline_start + second,
+            crate::titles::solid_generator(fc_titles::Color::rgb(0x1a, 0x1a, 0x1a)),
+            second,
+        );
+        let (edited, _) = d.project.preview(0, &edit).unwrap();
+        let shown = cache.preview(seq, &edited);
+        let lane = shown.iter().find(|t| t.id == v1.id()).unwrap();
+        let names: Vec<&str> = lane.clips[..3].iter().map(|c| &*c.names[0]).collect();
+        let name = &*cache.clip(under.id).unwrap().names[0];
+        assert_eq!(names, [name, "Color #1A1A1A", name]);
     }
 
     /// Taking an edit into the cache keeps the lanes of the tracks it didn't touch and, on the

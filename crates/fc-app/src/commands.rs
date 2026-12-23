@@ -149,6 +149,7 @@ commands! {
     ToggleWaveforms, "Timeline: show waveforms (on / off)", [], EDITOR, Workspace::toggle_waveforms;
     ToggleSnapping, "Toggle snapping", ["n"], EDITOR, Workspace::toggle_snapping;
     ToggleLinkedSelection, "Toggle linked selection", ["secondary-shift-l"], EDITOR, Workspace::toggle_linked_selection;
+    ShowToolbox, "Show toolbox", [], EDITOR, Workspace::show_toolbox;
     ToggleMediaBrowser, "Toggle media browser", ["secondary-b"], EDITOR, Workspace::toggle_media_browser;
     ToggleInspector, "Toggle inspector", ["secondary-alt-b"], EDITOR, Workspace::toggle_inspector;
     ToggleViewerSource, "Viewer: switch source / timeline", ["q"], EDITOR, Workspace::toggle_viewer_source;

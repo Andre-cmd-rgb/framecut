@@ -15,14 +15,14 @@ use fc_color::{BitDepth, ProfileRegistry};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Rounding, Time, TimeBase, TrackId};
 use fc_media::{
     AudioFormat, AudioSession, ChromaSubsampling, ColorTags, CpuPlanes, DecodePath,
-    DecodePreferences, FrameData, GpuApi, GpuSurface, MediaError, MediaProvider, NativeTexture,
-    PixelLayout, ProviderRegistry, Rect, SourceDescription, StreamDescription, StreamKind,
-    VideoFrame, VideoSession, VideoSessionInfo, VideoStreamInfo,
+    DecodePreferences, Fallback, FallbackCause, FrameData, GpuApi, GpuSurface, MediaError,
+    MediaProvider, NativeTexture, PixelLayout, ProviderRegistry, Rect, SourceDescription,
+    StreamDescription, StreamKind, VideoFrame, VideoSession, VideoSessionInfo, VideoStreamInfo,
 };
 use fc_playback::grade::{GradeParams, LutCache};
 use fc_playback::plan::Resolve;
 use fc_playback::plan::{
-    Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PictureState, Prewarm,
+    Accepted, CursorPool, Evaluator, Horizon, Input, LookTable, Mix, PicIx, PictureState, Prewarm,
     Program, RunError, RunId, Slot, Sources, Target, TitleBindings, TitleHolder, TitleId,
     TitleNeed, TitlePrep, bind, decode_slot, open_run, wanted_frames,
 };
@@ -113,6 +113,8 @@ struct FakeFile {
     frames: Vec<VideoFrame>,
     /// Frame that fails to decode.
     fail_at: Option<usize>,
+    /// The GPU's decoder gives up at this frame, and the CPU goes on.
+    turned_down_at: Option<usize>,
     opens: AtomicUsize,
     seeks: AtomicUsize,
 }
@@ -173,6 +175,7 @@ impl FakeFile {
         FakeFile {
             frames,
             fail_at: None,
+            turned_down_at: None,
             opens: AtomicUsize::new(0),
             seeks: AtomicUsize::new(0),
         }
@@ -228,6 +231,10 @@ impl VideoSession for Session {
         if self.file.fail_at == Some(self.next) {
             return Err(MediaError::Unsupported("corrupt frame".into()));
         }
+        if self.file.turned_down_at == Some(self.next) {
+            self.info.path = DecodePath::Software { threads: 1 };
+            self.info.fallback_reason = Some(turned_down());
+        }
         self.next += 1;
         Ok(Some(f.clone()))
     }
@@ -241,6 +248,10 @@ impl VideoSession for Session {
             None => Ok(false),
         }
     }
+}
+
+fn turned_down() -> Fallback {
+    Fallback::new(FallbackCause::Format, "the fake device turned it down")
 }
 
 #[derive(Debug)]
@@ -273,7 +284,13 @@ impl MediaProvider for Files {
             info: VideoSessionInfo {
                 provider: "fake",
                 decoder: "fake".into(),
-                path: DecodePath::Software { threads: 1 },
+                path: match file.turned_down_at {
+                    Some(_) => DecodePath::Hardware {
+                        device: "fake".into(),
+                        gpu_frames: true,
+                    },
+                    None => DecodePath::Software { threads: 1 },
+                },
                 fallback_reason: None,
             },
             file: Arc::clone(file),
@@ -2571,6 +2588,43 @@ fn a_kept_picture_does_not_stand_in_for_one_that_cannot_be_read() {
         let expected = (n != 6).then_some(n);
         assert_eq!(picture, expected, "frame {n}: {:?}", slot.error);
         assert_eq!(slot.error.is_some(), n == 6, "frame {n}");
+    }
+}
+
+/// A decoder that hands over to the CPU says so with its pictures, those kept for going back
+/// too.
+#[test]
+fn pictures_say_how_they_were_decoded() {
+    let mut tl = Tl::new(FrameRate::FPS_24, 1);
+    let mut file = FakeFile::regular(1, tl.rate, 48, Time::ZERO);
+    file.turned_down_at = Some(0);
+    let a = tl.add_file("a.mov", Time::ZERO, file);
+    tl.append(0, a, 0, 40);
+    let program = tl.program();
+    let (providers, _) = tl.providers();
+    let mut sources = Sources::new(Resolve::Original);
+    let mut pool = CursorPool::new(CompositionLimits::STARTING, 8, prefs());
+    pool.set_history(1 << 20);
+    let mut eval = Evaluator::new(&program);
+    let mut slot = program.slot();
+    for (epoch, n) in (1..).zip([0, 1, 5, 2]) {
+        pool.begin(program.id(), epoch);
+        eval.evaluate_into(n, epoch, &mut slot);
+        sources.resolve_slot(&mut slot, &tl.names);
+        decode_slot(&mut slot, &sources, &mut pool, &providers).unwrap();
+        let picture = slot.picture(PicIx(0)).expect("a picture");
+        assert_eq!(
+            picture.decoded.path,
+            DecodePath::Software { threads: 1 },
+            "frame {n}"
+        );
+        assert_eq!(
+            picture.decoded.fallback_reason,
+            Some(turned_down()),
+            "frame {n}"
+        );
+        let cursor = pool.cursor(slot.requests[0].run).expect("a decoder");
+        assert_eq!(&**cursor.label(), "sw:1", "frame {n}");
     }
 }
 

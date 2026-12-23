@@ -58,6 +58,7 @@ use crate::source_frames::{PictureTimes, SourceTransport};
 use crate::theme::Theme;
 use crate::timescale::{TimeScale, snap_to_frame};
 use crate::title_editor::TitleEditor;
+use crate::toolbox::Toolbox;
 use crate::transport::{
     Program, Slot, Transport, TransportStatus, TransportSubscription, judge, pump_updates, shuttle,
 };
@@ -145,6 +146,7 @@ pub enum DividerKind {
     Media,
     Inspector,
     Timeline,
+    TrackHeaders,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,6 +229,8 @@ pub struct Workspace {
     pub head_frames: ImageCache<HeadKey>,
     /// Imports, the browser's selection and its dialogs.
     pub bin: MediaBin,
+    /// Transitions, titles and colors, in the clips' place on the Edit page.
+    pub toolbox: Toolbox,
     /// The Color page's shot strip: its shots, its scroll, and the shot it last brought into
     /// view.
     pub shots: ShotList,
@@ -577,6 +581,7 @@ impl Workspace {
             thumbnails: ImageCache::new(POSTER_BYTES),
             head_frames: ImageCache::new(HEAD_FRAME_BYTES),
             bin,
+            toolbox: Toolbox::new(cx),
             shots: ShotList::default(),
             shots_scroll: ScrollHandle::new(),
             shots_focus: cx.focus_handle().tab_stop(true),
@@ -907,9 +912,14 @@ impl Workspace {
 
     /// The frame on screen and how it was decoded, for the status bar.
     pub fn decode_status(&self) -> Option<DecodeStatus> {
-        let (gpu, width, height) = match self.shown? {
-            Shown::Gap | Shown::Graphics => return None,
-            Shown::Frame { gpu, width, height } => (gpu, width, height),
+        let Shown::Frame {
+            gpu,
+            fallback,
+            width,
+            height,
+        } = self.shown?
+        else {
+            return None;
         };
         let media = self.viewed_media();
         let source = media.and_then(|m| {
@@ -926,6 +936,7 @@ impl Workspace {
             source,
             size: (width, height),
             gpu,
+            fallback,
             preview: self.reduced_preview().map(|(_, h)| h),
             dropping: playing && self.health.dropping,
             proxy_at_hand: self.effective_quality() == Quality::Original
