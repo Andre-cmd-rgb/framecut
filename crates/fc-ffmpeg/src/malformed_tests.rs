@@ -154,7 +154,7 @@ impl Got {
                 }
             }
             if let Some(times) = self.check(provider.stream_times(path, stream.index)) {
-                let _ = times.end();
+                self.check(provider.is_gap(path, stream.index, times.first, times.last));
             }
             let control = DecodeControl::none();
             if let Some(times) = self.check(provider.frame_times(path, stream.index, &control)) {

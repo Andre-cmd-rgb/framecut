@@ -23,6 +23,9 @@ mod encode;
 mod frame_times;
 mod frames;
 mod gain;
+mod gaps;
+#[cfg(test)]
+mod gaps_tests;
 mod hw;
 mod log;
 #[cfg(test)]
@@ -39,6 +42,7 @@ use std::ffi::CString;
 use std::path::Path;
 use std::sync::Once;
 
+use fc_core::Time;
 use fc_media::{
     AudioFormat, AudioSession, DamagePolicy, DecodeControl, DecodePreferences, FrameTimes,
     MediaError, MediaProvider, SourceDescription, StreamTimes, VideoSession,
@@ -218,6 +222,17 @@ impl MediaProvider for FfmpegProvider {
     ) -> Result<FrameTimes, MediaError> {
         init();
         frame_times::frame_times(path, stream, control)
+    }
+
+    fn is_gap(
+        &self,
+        path: &Path,
+        stream: u32,
+        after: Time,
+        before: Time,
+    ) -> Result<bool, MediaError> {
+        init();
+        gaps::is_gap(path, stream, after, before)
     }
 
     fn probe_encoder(
