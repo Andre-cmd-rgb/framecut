@@ -1140,7 +1140,8 @@ fn clips_end_at_the_last_picture_whatever_the_file_declares() {
 }
 
 /// Sound is as long as it says, or as is found when it says nothing. What is only promised is
-/// refused: a copy that stopped after the header, and pictures nothing says the times of.
+/// refused: a copy that stopped after the header, and pictures nothing says the times of. A
+/// recording without pictures that has a track for them is its sound.
 #[test]
 fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
     let (folder, cache) = (TempDir::new("holds"), TempDir::new("cache"));
@@ -1168,6 +1169,16 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
     write("half.flac", sound(), &half);
     write("empty.flac", sound(), &|f| f.frames.clear());
     write("empty.mkv", video(), &|f| f.frames.clear());
+    write("sound only.webm", video(), &|f| f.empty = vec![0]);
+    write("sound only, unsaid.webm", video(), &|f| {
+        (f.description.duration = None, f.empty = vec![0]).1;
+        f.description.streams[1].start = secs(0);
+    });
+    write("start of a copy.mkv", video(), &|f| {
+        (f.frames.truncate(6), f.empty = vec![0]).1;
+        f.description.streams[1].duration = None;
+    });
+    write("nothing at all.mkv", video(), &|f| f.empty = vec![0, 1]);
     write("no times.mov", video(), &|f| {
         (unsaid(f), f.untimed = true).1
     });
@@ -1209,6 +1220,8 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
             [
                 clip("half.flac", secs(1), secs(1)),
                 clip("scratched.mp4", secs(2), None),
+                clip("sound only, unsaid.webm", secs(2), None),
+                clip("sound only.webm", secs(2), None),
                 clip("unsaid.aac", secs(2), None),
                 clip("whole.mp3", secs(2), None),
             ],
@@ -1222,6 +1235,8 @@ fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
                 failure("empty.mkv", FailureKind::Damaged),
                 failure("no times.mov", FailureKind::NoLength),
                 failure("no times.mp3", FailureKind::Damaged),
+                failure("nothing at all.mkv", FailureKind::Damaged),
+                failure("start of a copy.mkv", FailureKind::Damaged),
             ],
             "{round}"
         );

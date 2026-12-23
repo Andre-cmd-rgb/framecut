@@ -85,6 +85,9 @@ pub struct FakeFile {
     /// The file has pictures or sound, but no times for them.
     #[serde(default)]
     pub untimed: bool,
+    /// Streams the file has a header for and nothing else.
+    #[serde(default)]
+    pub empty: Vec<u32>,
     /// 8-bit Y′CbCr code values of every pixel.
     pub yuv: [u8; 3],
 }
@@ -227,6 +230,7 @@ impl Fake {
             },
             frames,
             untimed: false,
+            empty: Vec::new(),
             yuv: self.yuv,
         }
     }
@@ -401,7 +405,11 @@ impl MediaProvider for FakeProvider {
             _ => Some(FrameRate::FPS_24),
         }
         .map(FrameRate::frame_duration);
-        let first = *file.frames.first().ok_or(MediaError::Damaged {
+        let there = file
+            .frames
+            .first()
+            .filter(|_| !file.empty.contains(&stream));
+        let first = *there.ok_or(MediaError::Damaged {
             stream,
             at: Time::ZERO,
             kind: DamageKind::EndsEarly,

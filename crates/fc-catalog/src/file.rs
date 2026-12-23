@@ -161,6 +161,35 @@ impl SourceFile {
         }
     }
 
+    /// Leaves out the pictures or the sound that clips would go by, as nothing of it is there.
+    /// False, and nothing changes, if the file has no other.
+    pub(crate) fn leave_out_empty(&mut self) -> bool {
+        let Some(main) = self.main_stream().map(|s| s.index) else {
+            return false;
+        };
+        let mut rest = self.clone();
+        for stream in &mut rest.description.streams {
+            if stream.index == main {
+                stream.kind = StreamKind::Data;
+            }
+        }
+        let has_other = rest.main_stream().is_some();
+        if has_other {
+            *self = rest;
+        }
+        has_other
+    }
+
+    /// Whether what was measured ends a second or more before the file says that it does, as in
+    /// one that was copied up to its first sound, or nothing could be measured.
+    pub(crate) fn stops_early(&self) -> bool {
+        let there = self.picture_duration().or_else(|| self.sound_duration());
+        there.is_none_or(|there| {
+            let said = self.description.duration;
+            said.is_some_and(|said| said >= there + Time::from_secs_int(1))
+        })
+    }
+
     /// How long the file says it is.
     pub fn declared_duration(&self) -> Option<Time> {
         self.video()

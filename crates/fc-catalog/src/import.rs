@@ -549,13 +549,20 @@ impl Importer {
         // file declares doesn't tell (`SourceFile::duration`): read it from packet times (no
         // decoding) when a provider can. Of a file that was cut off, only what is left counts,
         // which is known.
-        if file.main_stream().is_some_and(|s| s.cut_off.is_none()) {
+        let mut nothing_there = None;
+        while file.main_stream().is_some_and(|s| s.cut_off.is_none()) {
             match self.try_packet_frame_span(&mut file) {
                 Ok(fresh) => {
                     orig_dirty |= fresh;
                     *spans_measured += usize::from(fresh);
                 }
                 Err(MediaError::Unsupported(_)) => {}
+                // Recorders set up a track for pictures and then get none: the sound is good.
+                Err(e @ MediaError::Damaged { .. }) if file.leave_out_empty() => {
+                    orig_dirty = true;
+                    nothing_there = Some(e);
+                    continue;
+                }
                 // Nothing of it is there, whatever its header promises.
                 Err(
                     e @ (MediaError::Damaged { .. }
@@ -571,6 +578,12 @@ impl Importer {
                 // What can be read of a damaged file is worth having.
                 Err(_) => {}
             }
+            break;
+        }
+        if let Some(e) = nothing_there
+            && file.stops_early()
+        {
+            return Err(e.into());
         }
         let mut proxy_dirty = false;
         let mut proxy = match proxy {
