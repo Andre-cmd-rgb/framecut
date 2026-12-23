@@ -142,6 +142,8 @@ pub enum FailureKind {
     Unsupported,
     /// A provider recognized the format but could not read the file: damaged or incomplete.
     Damaged,
+    /// It doesn't say when its pictures are shown ([`CatalogError::NoLength`]).
+    NoLength,
     /// Its name, or a folder's, is not valid Unicode: a project could not be saved with it.
     Name,
     /// A bug in Framecut or a provider.
@@ -162,6 +164,7 @@ impl FailureKind {
                 | MediaError::Cancelled => FailureKind::Damaged,
             },
             CatalogError::Io { .. } => FailureKind::Unreadable,
+            CatalogError::NoLength(_) => FailureKind::NoLength,
             CatalogError::NotUnicode(_) => FailureKind::Name,
             CatalogError::NotMedia(_)
             | CatalogError::NoVideo(_)
@@ -458,8 +461,8 @@ impl Importer {
         if file.frame_span.is_some() {
             return Ok(false);
         }
-        let (stream, _) = file.video().ok_or_else(|| {
-            MediaError::Unsupported(format!("{} has no video", file.path().display()))
+        let stream = file.main_stream().ok_or_else(|| {
+            MediaError::Unsupported(format!("{} has no video or audio", file.path().display()))
         })?;
         let times = self.registry.stream_times(file.path(), stream.index)?;
         file.measured(times);
@@ -542,14 +545,32 @@ impl Importer {
             }
             return Err(CatalogError::NotMedia(file.path().to_path_buf()));
         }
-        // How long clips may be depends on where the pictures end, which what the file declares
-        // doesn't tell (`SourceFile::duration`): read it from packet times (no decoding) when a
-        // provider can. Of a file that was cut off, only what is left counts, which is known.
-        if file.video().is_some_and(|(s, _)| s.cut_off.is_none())
-            && let Ok(true) = self.try_packet_frame_span(&mut file)
-        {
-            orig_dirty = true;
-            *spans_measured += 1;
+        // How long clips may be depends on where the pictures or the sound end, which what the
+        // file declares doesn't tell (`SourceFile::duration`): read it from packet times (no
+        // decoding) when a provider can. Of a file that was cut off, only what is left counts,
+        // which is known.
+        if file.main_stream().is_some_and(|s| s.cut_off.is_none()) {
+            match self.try_packet_frame_span(&mut file) {
+                Ok(fresh) => {
+                    orig_dirty |= fresh;
+                    *spans_measured += usize::from(fresh);
+                }
+                Err(MediaError::Unsupported(_)) => {}
+                // Nothing of it is there, whatever its header promises.
+                Err(
+                    e @ (MediaError::Damaged { .. }
+                    | MediaError::Io { .. }
+                    | MediaError::NotFound(_)),
+                ) => return Err(e.into()),
+                Err(e) if file.duration().is_none() => {
+                    return Err(match file.video() {
+                        Some(_) => CatalogError::NoLength(file.path().to_path_buf()),
+                        None => e.into(),
+                    });
+                }
+                // What can be read of a damaged file is worth having.
+                Err(_) => {}
+            }
         }
         let mut proxy_dirty = false;
         let mut proxy = match proxy {

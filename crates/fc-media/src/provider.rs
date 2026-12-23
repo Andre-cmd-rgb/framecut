@@ -162,7 +162,8 @@ pub struct VideoSessionInfo {
     pub fallback_reason: Option<Fallback>,
 }
 
-/// Where a stream's pictures start and end, read from packet timestamps without decoding.
+/// Where a stream's pictures start and end, read from packet timestamps without decoding. Of a
+/// stream of sound, its packets take the place of pictures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamTimes {
     /// Presentation time of the first picture shown (the earliest one of the first group of
@@ -354,9 +355,10 @@ pub trait MediaProvider: Send + Sync + Debug {
             ))),
         }
     }
-    /// First and last presentation times of video stream `stream`, from packet timestamps
-    /// (the first group of pictures, then the last one), without decoding. Cheaper and more
-    /// exact than the container's declared duration. Providers that can't do this report
+    /// First and last presentation times of video or audio stream `stream`, from packet
+    /// timestamps (the first group of pictures, then the last one), without decoding. Cheaper
+    /// than decoding and more exact than the container's declared duration. A stream nothing is
+    /// there of is [`MediaError::Damaged`]. Providers that can't do this report
     /// [`MediaError::Unsupported`].
     fn stream_times(&self, path: &Path, stream: u32) -> Result<StreamTimes, MediaError> {
         let _ = (path, stream);

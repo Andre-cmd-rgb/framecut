@@ -1054,6 +1054,23 @@ unsafe fn wav_sound_cut_off(path: &Path, st: *mut ffi::AVStream) -> Option<Time>
     Some(Time::from_seconds(seconds))
 }
 
+/// Whether FFmpeg's MOV and MP4 demuxer reads `input`.
+pub(crate) fn is_mov(input: &ffmpeg_next::format::context::Input) -> bool {
+    // SAFETY: an open input, whose format is a static description with a name.
+    let name = unsafe { cstr((*(*input.as_ptr()).iformat).name) };
+    name.is_some_and(|n| n.as_bytes() == MOV_DEMUXER.to_bytes())
+}
+
+/// Whether the length FFmpeg gives `input` is the file's size divided by how much its first
+/// packets take a second: songs that get louder, saved so (AAC on its own, MP3 without the
+/// header that counts its packets), are off by any factor.
+pub(crate) fn length_is_a_guess(input: &ffmpeg_next::format::context::Input) -> bool {
+    use ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE;
+    // SAFETY: an open input; the field is read as a number.
+    let from = unsafe { read_enum(ptr::addr_of!((*input.as_ptr()).duration_estimation_method)) };
+    from == AVFMT_DURATION_FROM_BITRATE as i32
+}
+
 fn describe(
     input: &ffmpeg_next::format::context::Input,
     path: &Path,
@@ -1065,11 +1082,14 @@ fn describe(
         let pb = (*input.as_ptr()).pb;
         if pb.is_null() { 0 } else { ffi::avio_size(pb) }
     };
-    let is_mov = container.as_bytes() == MOV_DEMUXER.to_bytes();
+    let is_mov = is_mov(input);
     let is_wav = container == "wav";
     // SAFETY: the format context is valid while `input` lives.
     let raw_duration = unsafe { (*input.as_ptr()).duration };
-    let duration = convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64));
+    // A file that says nothing of how long it is is better known not to than taken at a guess.
+    let guess = length_is_a_guess(input);
+    let duration =
+        convert::ts(raw_duration, TimeBase::new(1, ffi::AV_TIME_BASE as i64)).filter(|_| !guess);
 
     let mut streams = Vec::new();
     for stream in input.streams() {
@@ -1152,7 +1172,7 @@ fn describe(
 
         let frames = stream.frames();
         let start = convert::ts(stream.start_time(), tb);
-        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO);
+        let duration = convert::ts(stream.duration(), tb).filter(|d| *d > Time::ZERO && !guess);
         let cut_off = if is_mov && size > 0 {
             // SAFETY: a stream of the open MOV `input`.
             unsafe { samples_cut_off(stream.as_ptr().cast_mut(), size, tb) }

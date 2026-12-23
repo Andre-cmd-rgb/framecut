@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use fc_core::{FrameRate, Time, TimeBase};
 use fc_media::{
     AudioFormat, AudioSession, AudioStreamInfo, ChromaSubsampling, ColorPrimaries, ColorRange,
-    ColorTags, CpuPlanes, DecodePath, DecodePreferences, FrameData, MatrixCoefficients, MediaError,
-    MediaProvider, PixelLayout, ProviderRegistry, Rect, SourceDescription, StreamDescription,
-    StreamKind, StreamTimes, TransferCharacteristic, VideoFrame, VideoSession, VideoSessionInfo,
-    VideoStreamInfo,
+    ColorTags, CpuPlanes, DamageKind, DecodePath, DecodePreferences, FrameData, MatrixCoefficients,
+    MediaError, MediaProvider, PixelLayout, ProviderRegistry, Rect, SourceDescription,
+    StreamDescription, StreamKind, StreamTimes, TransferCharacteristic, VideoFrame, VideoSession,
+    VideoSessionInfo, VideoStreamInfo,
 };
 use fc_power::{MachineInfo, PowerObservation, PowerProfile, PowerSource, UserOverride, decide};
 use serde::{Deserialize, Serialize};
@@ -80,8 +80,11 @@ pub fn on_battery() -> PowerProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FakeFile {
     pub description: SourceDescription,
-    /// Presentation times of every video frame.
+    /// Presentation times of every video frame, or of the packets of sound without a picture.
     pub frames: Vec<Time>,
+    /// The file has pictures or sound, but no times for them.
+    #[serde(default)]
+    pub untimed: bool,
     /// 8-bit Y′CbCr code values of every pixel.
     pub yuv: [u8; 3],
 }
@@ -144,7 +147,7 @@ impl Fake {
     pub fn audio_only() -> Fake {
         Fake {
             video: false,
-            ..Fake::video(0, 0, 0)
+            ..Fake::video(0, 0, 48)
         }
     }
 
@@ -223,6 +226,7 @@ impl Fake {
                 probed_by: String::new(),
             },
             frames,
+            untimed: false,
             yuv: self.yuv,
         }
     }
@@ -380,32 +384,40 @@ impl MediaProvider for FakeProvider {
         }
         self.counters.stream_times.fetch_add(1, Ordering::SeqCst);
         let file = read(path)?;
-        let (video, _) = file
-            .description
-            .video()
-            .filter(|(s, _)| s.index == stream)
-            .ok_or(MediaError::NoSuchStream {
+        let streams = &file.description.streams;
+        let read =
+            (streams.iter().find(|s| s.index == stream)).ok_or(MediaError::NoSuchStream {
                 file: path.into(),
                 index: stream,
             })?;
-        let first = *file.frames.first().ok_or_else(|| {
-            MediaError::Unsupported(format!("{} has no video frames", path.display()))
+        if file.untimed {
+            return Err(MediaError::Provider {
+                provider: "fake",
+                message: "no times".into(),
+            });
+        }
+        let packet = match &read.kind {
+            StreamKind::Video(v) => v.nominal_rate,
+            _ => Some(FrameRate::FPS_24),
+        }
+        .map(FrameRate::frame_duration);
+        let first = *file.frames.first().ok_or(MediaError::Damaged {
+            stream,
+            at: Time::ZERO,
+            kind: DamageKind::EndsEarly,
+            detail: "nothing there".into(),
         })?;
         let last = *file.frames.last().unwrap_or(&first);
         Ok(StreamTimes {
             first,
             last,
-            last_duration: None,
-            cut_off: video
+            last_duration: packet.filter(|_| matches!(read.kind, StreamKind::Audio(_))),
+            cut_off: read
                 .duration
-                .zip(video_frame(&file.description))
+                .zip(packet)
                 .is_some_and(|(says, len)| StreamTimes::is_cut_off(last + len, len, says)),
         })
     }
-}
-
-fn video_frame(desc: &SourceDescription) -> Option<Time> {
-    desc.video()?.1.nominal_rate.map(FrameRate::frame_duration)
 }
 
 #[derive(Debug)]

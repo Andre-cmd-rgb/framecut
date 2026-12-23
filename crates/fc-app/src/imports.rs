@@ -93,6 +93,10 @@ pub fn failure_reason(kind: Option<FailureKind>) -> &'static str {
         }
         Some(FailureKind::Unsupported) => "Framecut doesn't read this kind of file.",
         Some(FailureKind::Damaged) => "It is damaged or incomplete.",
+        Some(FailureKind::NoLength) => {
+            "It doesn't say when its pictures are shown. If it wasn't copied completely, copy it \
+             again; otherwise convert it to MOV or MP4."
+        }
         Some(FailureKind::Name) => {
             "Its name or a folder's has characters that can't be saved. Rename it and try again."
         }

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -1110,6 +1111,95 @@ fn clips_end_at_the_last_picture_whatever_the_file_declares() {
     assert_eq!(probe().description.cut_off(), one);
 }
 
+/// Sound is as long as it says, or as is found when it says nothing. What is only promised is
+/// refused: a copy that stopped after the header, and pictures nothing says the times of.
+#[test]
+fn what_a_file_holds_is_measured_and_what_holds_nothing_is_refused() {
+    let (folder, cache) = (TempDir::new("holds"), TempDir::new("cache"));
+    let secs = |n| Some(fc_core::Time::from_secs_int(n));
+    let write = |name: &str, fake: Fake, change: &dyn Fn(&mut common::FakeFile)| {
+        let mut f = fake.build();
+        change(&mut f);
+        f.write(&folder.join(name));
+    };
+    let unsaid = |f: &mut common::FakeFile| {
+        f.description.duration = None;
+        f.description.streams[0].duration = None;
+    };
+    // Sound starts a little after time zero here, and its first packet with it.
+    let from_start = |f: &mut common::FakeFile| {
+        f.description.streams[0].start = secs(0);
+    };
+    let half = |f: &mut common::FakeFile| {
+        from_start(f);
+        f.frames.truncate(24);
+    };
+    let (sound, video) = (Fake::audio_only, || Fake::video(64, 36, 48));
+    write("whole.mp3", sound(), &from_start);
+    write("unsaid.aac", sound(), &|f| (unsaid(f), from_start(f)).1);
+    write("half.flac", sound(), &half);
+    write("empty.flac", sound(), &|f| f.frames.clear());
+    write("empty.mkv", video(), &|f| f.frames.clear());
+    write("no times.mov", video(), &|f| {
+        (unsaid(f), f.untimed = true).1
+    });
+    write("no times.mp3", sound(), &|f| {
+        (unsaid(f), f.untimed = true).1
+    });
+    // Its times can't be read, but it says how long it is: better than nothing.
+    write("scratched.mp4", video(), &|f| f.untimed = true);
+
+    for round in ["cold", "warm"] {
+        let importer = Importer::new(
+            common::fake_registry_with_stream_times().0,
+            Arc::new(ProfileRegistry::with_builtins()),
+            ProbeCache::new(cache.path()),
+        );
+        let paths = vec![folder.path().to_path_buf()];
+        let events = importer
+            .import_paths(paths, &on_battery(), ImportOptions::default())
+            .wait();
+        let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut clips = Vec::new();
+        let mut failed = Vec::new();
+        for event in &events {
+            match event {
+                ImportEvent::Clip { clip, .. } => {
+                    let file = &clip.original;
+                    let cut_off = file.description.cut_off();
+                    clips.push((name(clip.path()), file.duration(), cut_off));
+                }
+                ImportEvent::Failed { path, kind, .. } => failed.push((name(path), *kind)),
+                _ => {}
+            }
+        }
+        clips.sort();
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
+        let clip = |name: &str, length, cut_off| (name.to_owned(), length, cut_off);
+        assert_eq!(
+            clips,
+            [
+                clip("half.flac", secs(1), secs(1)),
+                clip("scratched.mp4", secs(2), None),
+                clip("unsaid.aac", secs(2), None),
+                clip("whole.mp3", secs(2), None),
+            ],
+            "{round}"
+        );
+        let failure = |name: &str, kind| (name.to_owned(), kind);
+        assert_eq!(
+            failed,
+            [
+                failure("empty.flac", FailureKind::Damaged),
+                failure("empty.mkv", FailureKind::Damaged),
+                failure("no times.mov", FailureKind::NoLength),
+                failure("no times.mp3", FailureKind::Damaged),
+            ],
+            "{round}"
+        );
+    }
+}
+
 #[test]
 fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     let (folder, cache) = (TempDir::new("pkt-battery"), TempDir::new("cache"));
@@ -1130,8 +1220,8 @@ fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     assert_eq!(counters.opens(), 0, "no video decoding needed");
     assert_eq!(
         counters.stream_times(),
-        3 + 1,
-        "the originals with pictures, and the proxy of the one metadata-matching clip"
+        4 + 1,
+        "the originals, and the proxy of the one metadata-matching clip"
     );
     // The clip arrived already verified on its Clip event, without waiting for a Verified event.
     assert!(
@@ -1184,7 +1274,7 @@ fn packet_timestamps_verify_eagerly_even_on_battery_without_decoding() {
     for e in job.wait() {
         cat3.apply(&e, &mut ids3);
     }
-    assert_eq!(counters3.stream_times(), 3);
+    assert_eq!(counters3.stream_times(), 4);
     assert_eq!(counters3.opens(), 0);
     assert_eq!(
         cat3.needs_verification(),
