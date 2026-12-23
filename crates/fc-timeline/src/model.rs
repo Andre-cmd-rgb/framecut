@@ -511,6 +511,14 @@ impl Track {
         self.transitions.iter().find(|tr| tr.to == id)
     }
 
+    /// Whether a transition is at the in point of clip `id`, and at its out point.
+    pub fn joined(&self, id: ClipId) -> (bool, bool) {
+        (
+            self.transition_to(id).is_some(),
+            self.transition_from(id).is_some(),
+        )
+    }
+
     /// The timeline range `transition` covers, if it belongs to this track.
     pub fn transition_span(&self, transition: &Transition) -> Option<Range<Time>> {
         let from = self.clips.iter().find(|c| c.id == transition.from)?;
@@ -698,7 +706,7 @@ impl Clip {
 
     /// Equal in everything but where it is on the timeline. Destructures so a new field cannot
     /// be missed.
-    pub(crate) fn eq_ignoring_start(&self, other: &Clip) -> bool {
+    pub fn eq_ignoring_start(&self, other: &Clip) -> bool {
         let Clip {
             id,
             media,

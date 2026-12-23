@@ -45,6 +45,8 @@ pub struct MediaBin {
     /// Where an import met the footage of missing sources.
     pub(crate) found: HashMap<MediaId, PathBuf>,
     pub scroll: ScrollHandle,
+    /// The browser's lines as they were last drawn.
+    pub(crate) lines: Option<crate::ui::media_browser::BrowserLines>,
     /// Projects opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
     /// The frame rate the user chose for the empty timeline, which the first clip then doesn't
@@ -68,6 +70,7 @@ impl MediaBin {
             dialog_task: None,
             found: HashMap::new(),
             scroll: ScrollHandle::new(),
+            lines: None,
             recent,
             rate_chosen: None,
             missing_lut: None,
@@ -281,14 +284,9 @@ impl Workspace {
             }
         };
         if let Some(key) = self.library.head_frame_finished(ticket) {
-            self.head_frames.insert(key, picture);
-            return self.head_frames.on_screen(&key);
+            return self.head_frames.arrive(key, picture);
         }
-        let asked = self.library.thumbnail_finished(media, ticket);
-        if asked {
-            self.thumbnails.insert(media, picture);
-        }
-        asked && self.thumbnails.on_screen(&media)
+        self.library.thumbnail_finished(media, ticket) && self.thumbnails.arrive(media, picture)
     }
 
     // ----- Reports from the catalog ---------------------------------------------------------
@@ -303,6 +301,8 @@ impl Workspace {
         let mut batch = Batch::default();
         // Results of an import or a check may change what is shown; stale ones change nothing.
         let mut redraw = false;
+        // A picture changes only the panels that show it (`ImageCache::arrivals`).
+        let mut pictures = false;
         for event in events {
             match event {
                 LibraryEvent::Import { generation, .. } if !self.library.is_current(generation) => {
@@ -311,7 +311,7 @@ impl Workspace {
                     redraw = true;
                     self.apply_import(job, event, &mut batch, cx);
                 }
-                LibraryEvent::Thumbnail(t) => redraw |= self.take_picture(t),
+                LibraryEvent::Thumbnail(t) => pictures |= self.take_picture(t),
             }
         }
         for id in &batch.changed {
@@ -325,8 +325,8 @@ impl Workspace {
         }
         if !batch.changed.is_empty() {
             self.settle_sources(&batch.changed, cx);
-        } else if redraw {
-            self.library_rev += 1;
+        } else if redraw || pictures {
+            self.library_rev += u64::from(redraw);
             cx.notify();
         }
     }

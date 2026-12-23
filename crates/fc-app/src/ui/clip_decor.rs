@@ -3,7 +3,7 @@
 //! read it once per change to the project ([`ClipExtras`]) and place it when they are rebuilt
 //! ([`ClipDecor`], [`crate::ui::wave_tiles`], [`crate::ui::fades`]).
 
-use fc_timeline::{Clip, Track, TrackKind};
+use fc_timeline::{Clip, TrackKind};
 use gpui::{
     App, Bounds, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, fill, point, px, rgb, size,
 };
@@ -43,15 +43,15 @@ pub(crate) struct ClipExtras {
 }
 
 impl ClipExtras {
-    /// Of `clip` on its `track`.
-    pub fn of(clip: &Clip, track: &Track) -> ClipExtras {
-        let kind = track.kind();
+    /// Of `clip` on a track of `kind`, with transitions at the edges `joined` says (see
+    /// `Track::joined`).
+    pub fn of(clip: &Clip, kind: TrackKind, joined: (bool, bool)) -> ClipExtras {
         let sounds = kind == TrackKind::Audio && !clip.is_generator();
         ClipExtras {
             swatch: clip.generator.as_ref().and_then(titles::solid_color),
             badge: levels::badge(clip, kind).map(Into::into),
-            sound: sounds.then(|| ClipSound::of(clip, track)),
-            fades: ClipFades::of(clip, track),
+            sound: sounds.then(|| ClipSound::of(clip, joined)),
+            fades: ClipFades::of(clip, kind, joined),
         }
     }
 }

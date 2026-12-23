@@ -1315,7 +1315,6 @@ impl Workspace {
             self.source_transport.seek(Time::ZERO);
         }
         self.verify_when_opened(id);
-        self.library_rev += 1;
         self.set_viewer_mode(ViewerMode::Source, cx);
         cx.notify();
     }

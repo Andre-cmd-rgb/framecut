@@ -1,7 +1,7 @@
 //! The sequence as the timeline's lanes draw it: worked out once per change to the project,
 //! so a zoom, a scroll or a drag never formats a name or walks clips that are off screen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -71,7 +71,7 @@ pub(crate) struct LaneTrack {
 
 /// The sequence as the lanes draw it, rebuilt only when the project or the media names
 /// change (never for a zoom, a scroll or a playhead move).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct LaneCache {
     pub(super) key: Option<(u64, u64, usize, u64)>,
     /// Top to bottom: the highest video track first, then A1, A2...
@@ -84,6 +84,10 @@ pub struct LaneCache {
     pub duration: Time,
     /// Every clip edge, zero and the end, sorted: what the playhead snaps to.
     pub edges: Vec<Time>,
+    /// What it was built from. An edit copies only the tracks it changes, so the tracks and
+    /// clips that are still the same keep their lanes.
+    base: Option<Sequence>,
+    names: HashMap<MediaId, String>,
 }
 
 /// A clip's label forms and their lengths (see [`LaneClip::names`]).
@@ -171,24 +175,82 @@ pub(super) fn drawn_transitions<'a>(
         .chain(gone.map(|t| (t, true)))
 }
 
-/// `track` of `seq` as its lane draws it, naming clips with `names`.
-fn lane_track(seq: &Sequence, track: &Track, names: impl Fn(&Clip) -> NameForms) -> LaneTrack {
+/// A track as it was, with its lane: clips that didn't change are taken from it.
+#[derive(Clone, Copy)]
+struct Before<'a> {
+    track: &'a Track,
+    lane: &'a LaneTrack,
+    /// Where each clip was ([`LaneCache::index`]), and which of its tracks this is.
+    index: &'a HashMap<ClipId, (usize, usize)>,
+    at: usize,
+}
+
+impl Before<'_> {
+    /// Where `id` was on the track. `next` is a guess: right after the clip before it.
+    fn place(&self, id: ClipId, next: usize) -> Option<usize> {
+        if self.lane.clips.get(next).is_some_and(|c| c.id == id) {
+            return Some(next);
+        }
+        let &(t, i) = self.index.get(&id)?;
+        (t == self.at).then_some(i)
+    }
+}
+
+/// The clips of `track` with a transition at their in point, and at their out point.
+fn joined(track: &Track) -> [HashSet<ClipId>; 2] {
+    let all = track.transitions();
+    [
+        all.iter().map(|tr| tr.to).collect(),
+        all.iter().map(|tr| tr.from).collect(),
+    ]
+}
+
+/// `track` of `seq` as its lane draws it, naming clips with `names`. What `before` had of it
+/// is kept.
+fn lane_track(
+    seq: &Sequence,
+    track: &Track,
+    before: Option<Before>,
+    names: impl Fn(&Clip) -> NameForms,
+) -> LaneTrack {
     let rate = seq.frame_rate();
+    let ends = joined(track);
+    let joined_at =
+        |ends: &[HashSet<ClipId>; 2], id| (ends[0].contains(&id), ends[1].contains(&id));
+    let old_ends = before.map(|b| joined(b.track)).unwrap_or_default();
+    let mut next = 0;
     let clips = track
         .clips()
         .iter()
         .map(|c| {
+            let joined = joined_at(&ends, c.id);
+            let start_f = frames_f64(c.timeline_start, rate);
+            let end_f = frames_f64(c.timeline_end(), rate);
+            if let Some(b) = before
+                && let Some(i) = b.place(c.id, next)
+            {
+                next = i + 1;
+                if c.eq_ignoring_start(&b.track.clips()[i]) && joined_at(&old_ends, c.id) == joined
+                {
+                    return LaneClip {
+                        start: c.timeline_start,
+                        start_f,
+                        end_f,
+                        ..b.lane.clips[i].clone()
+                    };
+                }
+            }
             let (names, name_chars) = names(c);
             LaneClip {
                 id: c.id,
                 start: c.timeline_start,
                 duration: c.duration,
-                start_f: frames_f64(c.timeline_start, rate),
-                end_f: frames_f64(c.timeline_end(), rate),
+                start_f,
+                end_f,
                 media: c.media,
                 source_in: c.source_in,
                 generator: c.is_generator(),
-                extras: ClipExtras::of(c, track),
+                extras: ClipExtras::of(c, track.kind(), joined),
                 names,
                 name_chars,
             }
@@ -246,66 +308,133 @@ pub(super) fn top_to_bottom(seq: &Sequence) -> impl Iterator<Item = &Track> {
 }
 
 impl LaneCache {
-    /// Builds the cache for `seq`, naming clips with `name`.
-    pub(crate) fn build(seq: &Sequence, name: impl Fn(&Clip) -> String) -> LaneCache {
-        let mut cache = LaneCache {
-            duration: seq.duration(),
-            ..LaneCache::default()
-        };
-        let mut edges = vec![Time::ZERO, seq.duration()];
-        for track in top_to_bottom(seq) {
-            let lane = lane_track(seq, track, |c| {
-                if c.is_generator() {
-                    whole_name(&name(c))
-                } else {
-                    name_forms(&name(c))
-                }
-            });
-            let t = cache.tracks.len();
-            for (i, c) in lane.clips.iter().enumerate() {
-                cache.index.insert(c.id, (t, i));
-                edges.extend([c.start, c.start + c.duration]);
+    /// The cache for `seq`; `names` has the name of each file its clips show.
+    #[cfg(test)]
+    pub(crate) fn build(seq: &Sequence, names: HashMap<MediaId, String>) -> LaneCache {
+        let mut cache = LaneCache::default();
+        cache.update(seq, names);
+        cache
+    }
+
+    /// Brings the cache to `seq`, which is mostly what it was built from: only what changed is
+    /// worked out. A file that got another name has every lane rebuilt; it is rare. One that
+    /// had none has not: `names` has every file of the project, so no clip showed it yet.
+    pub(crate) fn update(&mut self, seq: &Sequence, names: HashMap<MediaId, String>) {
+        let renamed = self
+            .names
+            .iter()
+            .any(|(id, was)| names.get(id).is_some_and(|name| name != was));
+        let before = self
+            .base
+            .take()
+            .filter(|b| !renamed && b.frame_rate() == seq.frame_rate());
+        let tracks: Vec<Rc<LaneTrack>> = self.lanes(before.as_ref(), seq, |c| {
+            if let Some(generator) = &c.generator {
+                return whole_name(&crate::titles::generator_name(generator));
             }
-            cache.clips += lane.clips.len();
-            cache.tracks.push(Rc::new(lane));
+            names
+                .get(&c.media)
+                .map_or_else(|| name_forms(&c.media.to_string()), |n| name_forms(n))
+        });
+        let same = before.is_some()
+            && tracks.len() == self.tracks.len()
+            && tracks
+                .iter()
+                .zip(&self.tracks)
+                .all(|(a, b)| Rc::ptr_eq(a, b));
+        self.names = names;
+        self.base = Some(seq.clone());
+        if same {
+            return;
         }
-        cache.shots = seq
+        self.tracks = tracks;
+        self.duration = seq.duration();
+        self.clips = self.tracks.iter().map(|t| t.clips.len()).sum();
+        self.shots = seq
             .tracks_of(TrackKind::Video)
             .next()
             .map_or(0, |t| t.clips().len());
-        edges.sort();
-        edges.dedup();
-        cache.edges = edges;
-        cache
+        self.index.clear();
+        self.edges.clear();
+        self.edges.extend([Time::ZERO, self.duration]);
+        for (t, lane) in self.tracks.iter().enumerate() {
+            for (i, c) in lane.clips.iter().enumerate() {
+                self.index.insert(c.id, (t, i));
+                self.edges.extend([c.start, c.start + c.duration]);
+            }
+        }
+        self.edges.sort();
+        self.edges.dedup();
+    }
+
+    /// The lanes of `seq`, taking those of `base` (what this was built from) that are the same.
+    fn lanes(
+        &self,
+        base: Option<&Sequence>,
+        seq: &Sequence,
+        names: impl Fn(&Clip) -> NameForms,
+    ) -> Vec<Rc<LaneTrack>> {
+        top_to_bottom(seq)
+            .map(|track| {
+                let before = base.and_then(|base| {
+                    let at = self.tracks.iter().position(|l| l.id == track.id())?;
+                    Some(Before {
+                        track: base.track(track.id())?,
+                        lane: &self.tracks[at],
+                        index: &self.index,
+                        at,
+                    })
+                });
+                if let Some(b) = before
+                    && std::ptr::eq(b.track, track)
+                    && *b.lane.label == *crate::names::track_label(seq, track.id())
+                {
+                    return Rc::clone(&self.tracks[b.at]);
+                }
+                Rc::new(lane_track(seq, track, before, &names))
+            })
+            .collect()
     }
 
     /// The tracks as an edit of `base` (the sequence this was built from) would leave them in
     /// `edited`. An edit copies only the tracks it changes, so the others are taken as they
     /// are, and names come from here.
     pub(super) fn preview(&self, base: &Sequence, edited: &Sequence) -> Vec<Rc<LaneTrack>> {
-        top_to_bottom(edited)
-            .enumerate()
-            .map(|(i, track)| {
-                if let Some(lane) = self.tracks.get(i).filter(|l| l.id == track.id())
-                    && base
-                        .track(track.id())
-                        .is_some_and(|t| std::ptr::eq(t, track))
-                {
-                    return Rc::clone(lane);
-                }
-                Rc::new(lane_track(edited, track, |c| {
-                    self.clip(c.id).map_or_else(
-                        || name_forms(""),
-                        |known| (known.names.clone(), known.name_chars),
-                    )
-                }))
-            })
+        self.lanes(Some(base), edited, |c| {
+            self.clip(c.id).map_or_else(
+                || name_forms(""),
+                |known| (known.names.clone(), known.name_chars),
+            )
+        })
+    }
+
+    /// What clips show in `live`, a change of values being made to `base` (the sequence this
+    /// was built from), for those it is not the same for.
+    pub(super) fn live_extras(
+        &self,
+        base: &Sequence,
+        live: &Sequence,
+    ) -> HashMap<ClipId, ClipExtras> {
+        let lanes = self.preview(base, live);
+        let changed = lanes
+            .iter()
+            .filter(|lane| self.tracks.iter().all(|t| !Rc::ptr_eq(t, lane)));
+        changed
+            .flat_map(|lane| &lane.clips)
+            .filter(|c| self.clip(c.id).is_none_or(|was| was.extras != c.extras))
+            .map(|c| (c.id, c.extras.clone()))
             .collect()
     }
 
     pub(crate) fn clip(&self, id: ClipId) -> Option<&LaneClip> {
+        self.place(id).map(|(_, clip)| clip)
+    }
+
+    /// Clip `id` and the track it is on.
+    pub(super) fn place(&self, id: ClipId) -> Option<(&LaneTrack, &LaneClip)> {
         let &(t, i) = self.index.get(&id)?;
-        self.tracks.get(t)?.clips.get(i)
+        let track = self.tracks.get(t)?;
+        Some((track, track.clips.get(i)?))
     }
 }
 
@@ -319,7 +448,7 @@ mod tests {
     fn lane_cache_finds_visible_clips_and_labels_fit() {
         let d = crate::demo::demo();
         let seq = d.project.sequence(0).unwrap();
-        let cache = LaneCache::build(seq, |c| crate::names::clip_name(c, &d.media, &d.project));
+        let cache = LaneCache::build(seq, crate::names::media_names(&d.media, &d.project));
         // V2 on top, then V1, A1, A2.
         let labels: Vec<&str> = cache.tracks.iter().map(|t| t.label.as_ref()).collect();
         assert_eq!(labels, ["V2", "V1", "A1", "A2"]);
@@ -364,7 +493,7 @@ mod tests {
     fn a_preview_rebuilds_only_changed_tracks() {
         let d = crate::demo::demo();
         let seq = d.project.sequence(0).unwrap();
-        let cache = LaneCache::build(seq, |c| crate::names::clip_name(c, &d.media, &d.project));
+        let cache = LaneCache::build(seq, crate::names::media_names(&d.media, &d.project));
         let v1 = seq.tracks_of(TrackKind::Video).next().unwrap();
         let clip = v1.clips()[1].id;
         let one = seq.frame_rate().frame_duration();
@@ -387,6 +516,130 @@ mod tests {
         for (a, b) in new.clips.iter().zip(&old.clips) {
             assert_eq!((a.id, &a.names), (b.id, &b.names));
         }
+    }
+
+    /// Taking an edit into the cache keeps the lanes of the tracks it didn't touch and, on the
+    /// one it did, everything about the clips that stayed. The result is what building it all
+    /// again gives.
+    #[test]
+    fn an_edit_works_out_only_what_it_changed() {
+        let d = crate::demo::demo();
+        let mut p = d.project;
+        let names = || crate::names::media_names(&d.media, &crate::demo::demo().project);
+        let mut cache = LaneCache::build(p.sequence(0).unwrap(), names());
+        let v1 = |p: &fc_timeline::Project| {
+            let seq = p.sequence(0).unwrap();
+            let track = seq.tracks_of(TrackKind::Video).next().unwrap();
+            track.clips().iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        let clips = v1(&p);
+        let second = Time::from_secs_int(1);
+        let with_linked = true;
+        let edits = [
+            fc_timeline::Edit::RippleTrim {
+                clip: clips[1],
+                edge: fc_timeline::Edge::Out,
+                delta: -second,
+                with_linked,
+            },
+            fc_timeline::Edit::SetOpacity {
+                clip: clips[2],
+                opacity: fc_timeline::Opacity::new(0.5),
+            },
+            fc_timeline::Edit::Split {
+                clip: clips[3],
+                at: p
+                    .sequence(0)
+                    .unwrap()
+                    .clip(clips[3])
+                    .unwrap()
+                    .timeline_start
+                    + second,
+                with_linked,
+            },
+            fc_timeline::Edit::Delete {
+                clips: vec![clips[0], clips[1]],
+                with_linked,
+            },
+            fc_timeline::Edit::AddTrack {
+                kind: TrackKind::Video,
+                index: Some(0),
+            },
+        ];
+        let same = |a: &LaneCache, b: &LaneCache| {
+            assert_eq!(format!("{:?}", a.tracks), format!("{:?}", b.tracks));
+            assert_eq!((&a.index, &a.edges), (&b.index, &b.edges));
+            assert_eq!(
+                (a.clips, a.shots, a.duration),
+                (b.clips, b.shots, b.duration)
+            );
+        };
+        for edit in edits {
+            // Clips made again lose this mark: only the ones cut, trimmed, changed or next to
+            // a transition that went.
+            let mut marked = cache.clone();
+            for lane in &mut marked.tracks {
+                for c in &mut Rc::make_mut(lane).clips {
+                    c.name_chars[2] = usize::MAX;
+                }
+            }
+            let before = cache.tracks.clone();
+            let base = p.sequence(0).unwrap().clone();
+            p.apply(0, edit).unwrap();
+            let seq = p.sequence(0).unwrap();
+            marked.update(seq, names());
+            let clips = marked.tracks.iter().flat_map(|t| &t.clips);
+            let made = clips.filter(|c| c.name_chars[2] != usize::MAX).count();
+            assert!(made <= 4, "{made} of {} clips made again", marked.clips);
+            cache.update(seq, names());
+            same(&cache, &LaneCache::build(seq, names()));
+            for lane in &cache.tracks {
+                let touched = !std::ptr::eq(
+                    seq.track(lane.id).unwrap(),
+                    base.track(lane.id).unwrap_or(seq.tracks().next().unwrap()),
+                );
+                let old = before
+                    .iter()
+                    .find(|t| t.id == lane.id && t.label == lane.label);
+                if let Some(old) = old.filter(|_| base.track(lane.id).is_some()) {
+                    assert_eq!(Rc::ptr_eq(old, lane), !touched, "{}", lane.label);
+                }
+            }
+        }
+        // A picture arriving, or anything else that isn't a name: nothing is made again.
+        let before = cache.tracks.clone();
+        cache.update(p.sequence(0).unwrap(), names());
+        assert!(
+            before
+                .iter()
+                .zip(&cache.tracks)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        );
+        // Another name reaches every lane.
+        let mut other = names();
+        for name in other.values_mut() {
+            name.push_str("_X");
+        }
+        cache.update(p.sequence(0).unwrap(), other.clone());
+        same(&cache, &LaneCache::build(p.sequence(0).unwrap(), other));
+    }
+
+    /// A value being dragged is worked out for the clips it changes only.
+    #[test]
+    fn a_live_value_shows_on_its_clip() {
+        let d = crate::demo::demo();
+        let seq = d.project.sequence(0).unwrap();
+        let cache = LaneCache::build(seq, HashMap::new());
+        let clip = seq.tracks_of(TrackKind::Video).next().unwrap().clips()[2].id;
+        let edit = fc_timeline::Edit::SetOpacity {
+            clip,
+            opacity: fc_timeline::Opacity::new(0.3),
+        };
+        let (live, _) = d.project.preview(0, &edit).unwrap();
+        let extras = cache.live_extras(seq, &live);
+        assert_eq!(extras.keys().collect::<Vec<_>>(), [&clip]);
+        assert_eq!(extras[&clip].badge.as_deref(), Some("30%"));
+        assert!(cache.live_extras(seq, seq).is_empty());
     }
 
     /// Dragging an edge off its cut keeps the chip of the transition it would remove in
@@ -417,7 +670,7 @@ mod tests {
             .unwrap();
         let id = created.transitions[0];
         let seq = p.sequence(0).unwrap();
-        let cache = LaneCache::build(seq, |_| String::new());
+        let cache = LaneCache::build(seq, HashMap::new());
         let edit = fc_timeline::Edit::Trim {
             clip,
             edge: fc_timeline::Edge::Out,

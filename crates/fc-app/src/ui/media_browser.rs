@@ -6,6 +6,7 @@
 //! with ten, and only their posters are asked for ahead of the others.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use fc_core::{MediaId, Time};
 use gpui::{
@@ -83,6 +84,43 @@ fn lines(media: &[MediaItem], columns: Option<usize>) -> Vec<Line> {
     }
 }
 
+/// The browser's lines with their heights, kept from one draw to the next: a scroll reads
+/// them, only a change to the media or the columns makes them anew.
+#[derive(Debug)]
+pub(crate) struct BrowserLines {
+    /// The library's revision, how many clips there are, the grid's columns and the height of
+    /// a line of clips.
+    key: (u64, usize, Option<usize>, u32),
+    lines: Rc<Vec<(Line, f32)>>,
+}
+
+impl BrowserLines {
+    fn new(
+        rev: u64,
+        media: &[MediaItem],
+        columns: Option<usize>,
+        clips_h: f32,
+        last: Option<BrowserLines>,
+    ) -> BrowserLines {
+        let key = (rev, media.len(), columns, clips_h.to_bits());
+        if let Some(last) = last.filter(|l| l.key == key) {
+            return last;
+        }
+        let height = |line: &Line| match line {
+            Line::Day(..) => DAY_H,
+            Line::Clips(_) => clips_h,
+        };
+        let lines = lines(media, columns).into_iter().map(|l| {
+            let h = height(&l);
+            (l, h)
+        });
+        BrowserLines {
+            key,
+            lines: Rc::new(lines.collect()),
+        }
+    }
+}
+
 /// The lines on screen, and the room the ones above and below take.
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
@@ -93,12 +131,12 @@ struct Shown {
 
 /// Which of the lines with these heights a list scrolled down by `from` shows in `view` pixels,
 /// with a little more on both sides so a wheel step never shows a gap.
-fn shown(heights: &[f32], from: f32, view: f32) -> Shown {
+fn shown(heights: impl Iterator<Item = f32>, from: f32, view: f32) -> Shown {
     let margin = view / 4.0;
     let (from, to) = (from - margin, from + view + margin);
     let (mut y, mut above, mut below) = (0.0, 0.0, 0.0);
     let (mut first, mut last) = (0, 0);
-    for (i, h) in heights.iter().enumerate() {
+    for (i, h) in heights.enumerate() {
         if y + h <= from {
             above += h;
             first = i + 1;
@@ -770,27 +808,28 @@ impl Workspace {
         } else {
             let (cols, cell) = grid_columns(width);
             let thumb_h = (cell * 9.0 / 16.0).round();
-            let lines = lines(&self.media, grid.then_some(cols));
-            let heights: Vec<f32> = lines
-                .iter()
-                .map(|l| match l {
-                    Line::Day(..) => DAY_H,
-                    Line::Clips(_) if grid => thumb_h + CAPTION_H + GRID_GAP,
-                    Line::Clips(_) => ROW_H,
-                })
-                .collect();
+            let columns = grid.then_some(cols);
+            let clips_h = if grid {
+                thumb_h + CAPTION_H + GRID_GAP
+            } else {
+                ROW_H
+            };
+            let last = self.bin.lines.take();
+            let known = BrowserLines::new(self.library_rev, &self.media, columns, clips_h, last);
+            let lines = Rc::clone(&known.lines);
+            self.bin.lines = Some(known);
             let from = -f32::from(self.bin.scroll.offset().y);
-            let visible = shown(&heights, from, window_h);
+            let visible = shown(lines.iter().map(|(_, h)| *h), from, window_h);
             // The room above also holds the grid's own margin.
             let margin = if grid { GRID_PAD } else { 0.0 };
             body = body.child(div().h(px(visible.above + margin)).flex_none());
-            for line in &lines[visible.lines.clone()] {
+            for (line, _) in &lines[visible.lines.clone()] {
                 body = body.child(match line {
                     Line::Day(day, n) => Self::day_heading(day, *n, theme),
                     Line::Clips(indices) if grid => {
                         let mut row = div()
                             .flex_none()
-                            .h(px(thumb_h + CAPTION_H + GRID_GAP))
+                            .h(px(clips_h))
                             .px(px(GRID_PAD))
                             .flex()
                             .gap(px(GRID_GAP));
@@ -872,13 +911,36 @@ mod tests {
         );
     }
 
+    /// Scrolling and pictures arriving read the lines there are.
+    #[test]
+    fn lines_are_made_once_for_the_same_media() {
+        let media = [item(1, "2026-08-05"), item(2, "2026-08-06")];
+        let first = BrowserLines::new(1, &media, None, ROW_H, None);
+        let lines = Rc::clone(&first.lines);
+        assert_eq!(lines.len(), 4);
+        assert_eq!((lines[0].1, lines[1].1), (DAY_H, ROW_H));
+        let again = BrowserLines::new(1, &media, None, ROW_H, Some(first));
+        assert!(Rc::ptr_eq(&again.lines, &lines));
+        for (rev, count, columns, h) in [
+            (2, 2, None, ROW_H),
+            (1, 1, None, ROW_H),
+            (1, 2, Some(3), ROW_H),
+            (1, 2, None, 100.0),
+        ] {
+            let last = BrowserLines::new(1, &media, None, ROW_H, None);
+            let old = Rc::clone(&last.lines);
+            let new = BrowserLines::new(rev, &media[..count], columns, h, Some(last));
+            assert!(!Rc::ptr_eq(&new.lines, &old));
+        }
+    }
+
     /// However long the list, only what fits is built, and the whole keeps its height.
     #[test]
     fn only_the_lines_on_screen_are_built() {
         let heights = vec![50.0; 5000];
         let total: f32 = heights.iter().sum();
         for from in [0.0, 1234.0, 120_000.0, total - 600.0] {
-            let s = shown(&heights, from, 600.0);
+            let s = shown(heights.iter().copied(), from, 600.0);
             assert!(s.lines.len() <= 20, "{s:?}");
             let built = s.lines.len() as f32 * 50.0;
             assert_eq!(s.above + built + s.below, total);
@@ -887,9 +949,9 @@ mod tests {
             assert!(s.above + built >= (from + 600.0).min(total));
         }
         // A list that got shorter while scrolled down.
-        let past = shown(&heights[..3], 9_000.0, 600.0);
+        let past = shown(heights[..3].iter().copied(), 9_000.0, 600.0);
         assert_eq!((past.lines, past.above, past.below), (3..3, 150.0, 0.0));
-        assert_eq!(shown(&[], 0.0, 600.0).lines, 0..0);
+        assert_eq!(shown([].into_iter(), 0.0, 600.0).lines, 0..0);
     }
 
     #[test]
