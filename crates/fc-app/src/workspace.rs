@@ -256,8 +256,8 @@ pub struct Workspace {
     /// The media providers registered at startup, for a new playback engine and picture times.
     pub(crate) providers: ProviderRegistry,
     pub surface: SurfaceLink,
-    /// The viewer's video area from the last layout, in window coordinates: popups over it
-    /// hide the native surface.
+    /// Where the viewer's picture is since the last layout, in window coordinates: popups over
+    /// it hide the native surface.
     pub viewer_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Physical pixels per logical pixel, from the last frame.
     pub(crate) scale_factor: f32,

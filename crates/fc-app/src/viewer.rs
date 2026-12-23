@@ -6,7 +6,8 @@
 //! app tells it where the viewer is and whether it is visible and hands its sink to the playback
 //! engine, which draws every picture, also a paused one again when a grade is dragged. Underneath,
 //! GPUI draws a dark area with the timecode and quality, which shows when the surface is hidden
-//! or no adapter is registered.
+//! or no adapter is registered. The surface has the shape of the film, so titles sit and break
+//! their lines in it as they do in an export.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use fc_playback::VideoSink;
 use fc_power::PowerProfile;
 use fc_render::ViewerGuides;
-use gpui::{Bounds, Pixels, Window};
+use gpui::{Bounds, Pixels, Window, point, px, size};
 use raw_window_handle::RawWindowHandle;
 
 use crate::safe_guides::TitleGuides;
@@ -44,6 +45,31 @@ impl PhysicalRect {
             width: (right - left).max(0.0) as u32,
             height: (bottom - top).max(0.0) as u32,
         }
+    }
+
+    fn to_logical(self, scale: f32) -> Bounds<Pixels> {
+        let logical = |pixels: f32| px(pixels / scale);
+        Bounds {
+            origin: point(logical(self.x as f32), logical(self.y as f32)),
+            size: size(logical(self.width as f32), logical(self.height as f32)),
+        }
+    }
+}
+
+/// The shape of every film: exports are 3840x2160 or 1920x1080.
+const FILM: (u32, u32) = (16, 9);
+
+/// Where the picture goes in the viewer's `area`: centered, as large as fits in exactly the
+/// film's shape. Titles are laid out for the size they are drawn at, and a pixel more on one
+/// side can move a word to the next line.
+pub fn picture_rect(area: PhysicalRect) -> PhysicalRect {
+    let units = (area.width / FILM.0).min(area.height / FILM.1);
+    let (width, height) = (units * FILM.0, units * FILM.1);
+    PhysicalRect {
+        x: area.x + ((area.width - width) / 2) as i32,
+        y: area.y + ((area.height - height) / 2) as i32,
+        width,
+        height,
     }
 }
 
@@ -140,9 +166,13 @@ impl SurfaceLink {
         }
     }
 
-    /// Called from the viewer element's prepaint with its layout bounds.
-    pub fn update_bounds(&self, bounds: Bounds<Pixels>, window: &Window) {
-        self.set_bounds(PhysicalRect::from_logical(bounds, window.scale_factor()));
+    /// Called from the viewer element's prepaint with its layout bounds. Returns where the
+    /// picture is in them.
+    pub fn update_bounds(&self, bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+        let scale = window.scale_factor();
+        let rect = picture_rect(PhysicalRect::from_logical(bounds, scale));
+        self.set_bounds(rect);
+        rect.to_logical(scale)
     }
 
     pub(crate) fn set_bounds(&self, rect: PhysicalRect) {
@@ -198,7 +228,6 @@ impl SurfaceLink {
 mod tests {
     use super::*;
     use fc_titles::{Template, TitleSpec};
-    use gpui::{point, px, size};
 
     #[test]
     fn logical_to_physical() {
@@ -224,6 +253,74 @@ mod tests {
                 height: 450
             }
         );
+    }
+
+    #[test]
+    fn the_picture_has_the_shape_of_the_film() {
+        let area = |x, y, width, height| PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let of = |a| picture_rect(a);
+        // As large as fits, in the middle: beside each other, above each other, both.
+        assert_eq!(of(area(10, 20, 1920, 1080)), area(10, 20, 1920, 1080));
+        assert_eq!(of(area(10, 20, 2000, 1080)), area(50, 20, 1920, 1080));
+        assert_eq!(of(area(10, 20, 1920, 1280)), area(10, 120, 1920, 1080));
+        assert_eq!(of(area(0, 0, 15, 8)), area(7, 4, 0, 0));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (w, h) in [
+                (320.0, 180.0),
+                (811.0, 463.0),
+                (903.5, 377.25),
+                (333.0, 900.0),
+            ] {
+                let panel = Bounds {
+                    origin: point(px(261.5), px(80.25)),
+                    size: size(px(w), px(h)),
+                };
+                let all = PhysicalRect::from_logical(panel, scale);
+                let picture = picture_rect(all);
+                assert_eq!(picture.width * FILM.1, picture.height * FILM.0);
+                assert!(all.width - picture.width < 16 || all.height - picture.height < 9);
+                let sides = [
+                    (picture.x - all.x, all.width - picture.width),
+                    (picture.y - all.y, all.height - picture.height),
+                ];
+                for (before, both) in sides {
+                    assert_eq!(before as u32, both / 2);
+                }
+                // What the rest of the window avoids is where the picture is.
+                assert_eq!(
+                    PhysicalRect::from_logical(picture.to_logical(scale), scale),
+                    picture
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn titles_are_laid_out_as_in_an_export() {
+        let lines = [
+            "From Marrakesh to the sea in the first days of spring",
+            "2026",
+        ];
+        let title = TitleSpec::new(Template::CenteredTitle, lines);
+        let laid_out = |r: PhysicalRect| fc_titles::layout(&title, r.width, r.height);
+        for preset in fc_export::Preset::ALL {
+            let (width, height) = preset.size();
+            let export = fc_titles::layout(&title, width, height);
+            for (width, height) in [(903, 611), (700, 812), (1711, 540)] {
+                let panel = PhysicalRect {
+                    width,
+                    height,
+                    ..Default::default()
+                };
+                assert_ne!(laid_out(panel), export);
+                assert_eq!(laid_out(picture_rect(panel)), export);
+            }
+        }
     }
 
     #[test]
