@@ -2,14 +2,17 @@
 //!
 //! Supported keywords: `TITLE`, `LUT_1D_SIZE`, `LUT_3D_SIZE`, `DOMAIN_MIN`, `DOMAIN_MAX`,
 //! and Resolve's `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE`. Lines starting with `#` are
-//! comments, as is anything after `#` on a keyword or data line. LF and CRLF line endings
-//! and a UTF-8 byte order mark are accepted. Unknown keywords are errors rather than
-//! silently ignored, so a LUT is never applied with a meaning it did not have.
+//! comments, as is anything after `#` on a keyword or data line. LF and CRLF line endings,
+//! a UTF-8 byte order mark and titles and comments in any encoding are accepted. Unknown
+//! keywords are errors rather than silently ignored, so a LUT is never applied with a meaning
+//! it did not have.
 //!
 //! Sampling clamps inputs to the domain. Interpolation is written as
 //! `a + f · (b − a)` so that an identity LUT whose lattice step is a power of two
 //! (sizes 2, 3, 5, 9, 17, 33, 65, ...) reproduces every input bit for bit.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -83,6 +86,9 @@ impl Domain {
 /// Largest accepted sizes (the smallest is 2).
 const MAX_1D_SIZE: usize = 65_536;
 const MAX_3D_SIZE: usize = 256;
+
+/// Bytes a line may have: a license in one comment is some thousand.
+const MAX_LINE: u64 = 1 << 20;
 
 fn lerp(a: [f64; 3], b: [f64; 3], f: f64) -> [f64; 3] {
     [
@@ -291,136 +297,46 @@ pub enum CubeLut {
 }
 
 impl CubeLut {
-    /// Reads and parses a `.cube` file.
+    /// Reads and parses a `.cube` file, line by line: a file that is something else, a movie
+    /// picked by mistake, is refused at its first line instead of being read whole.
     pub fn load(path: &Path) -> Result<Self, CubeError> {
-        let text = std::fs::read_to_string(path).map_err(|source| CubeError::Io {
+        let io = |source| CubeError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
-        CubeLut::parse(&text)
+        };
+        CubeLut::read(BufReader::new(File::open(path).map_err(io)?), io)
+    }
+
+    fn read(
+        mut from: impl BufRead,
+        io: impl Fn(std::io::Error) -> CubeError,
+    ) -> Result<Self, CubeError> {
+        let mut parser = Parser::default();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut rest = from.by_ref().take(MAX_LINE);
+            if rest.read_until(b'\n', &mut line).map_err(&io)? == 0 {
+                return parser.finish();
+            }
+            if rest.limit() == 0 && line.last() != Some(&b'\n') {
+                return Err(CubeError::Syntax {
+                    line: parser.lines + 1,
+                    message: "the line is too long".into(),
+                });
+            }
+            // Titles and comments come in any encoding; everything else is ASCII.
+            parser.line(&String::from_utf8_lossy(&line))?;
+        }
     }
 
     /// Parses `.cube` text.
     pub fn parse(text: &str) -> Result<Self, CubeError> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut title: Option<String> = None;
-        let mut size_1d: Option<usize> = None;
-        let mut size_3d: Option<usize> = None;
-        let mut min: Option<[f64; 3]> = None;
-        let mut max: Option<[f64; 3]> = None;
-        let mut data: Vec<[f64; 3]> = Vec::new();
-        let mut surplus = 0usize;
-
-        for (index, line) in text.lines().enumerate() {
-            let line_no = index + 1;
-            let syntax = |message: String| CubeError::Syntax {
-                line: line_no,
-                message,
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let (keyword, rest) = trimmed
-                .split_once(char::is_whitespace)
-                .map_or((trimmed, ""), |(k, r)| (k, r.trim()));
-
-            // Data lines start with a number.
-            if keyword.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.')) {
-                let values = parse_numbers(strip_comment(trimmed), line_no)?;
-                let rgb: [f64; 3] = values.try_into().map_err(|v: Vec<f64>| {
-                    syntax(format!("expected 3 values, found {}", v.len()))
-                })?;
-                // Count surplus rows instead of storing them, so an untrusted file can't make
-                // the table grow past what its size line promised.
-                if expected_entries(size_1d, size_3d).is_some_and(|n| data.len() >= n) {
-                    surplus += 1;
-                } else {
-                    data.push(rgb);
-                }
-                continue;
-            }
-            if !data.is_empty() {
-                return Err(syntax(format!("keyword {keyword} after table data")));
-            }
-
-            let set_once = |slot: bool| {
-                if slot {
-                    Err(syntax(format!("duplicate {keyword}")))
-                } else {
-                    Ok(())
-                }
-            };
-            match keyword {
-                "TITLE" => {
-                    set_once(title.is_some())?;
-                    title = Some(parse_title(rest));
-                }
-                "LUT_1D_SIZE" | "LUT_3D_SIZE" => {
-                    let size: usize = strip_comment(rest)
-                        .parse()
-                        .map_err(|_| syntax(format!("invalid {keyword} {rest:?}")))?;
-                    let (slot, max) = if keyword == "LUT_1D_SIZE" {
-                        (&mut size_1d, MAX_1D_SIZE)
-                    } else {
-                        (&mut size_3d, MAX_3D_SIZE)
-                    };
-                    set_once(slot.is_some())?;
-                    if !(2..=max).contains(&size) {
-                        return Err(CubeError::InvalidSize(size));
-                    }
-                    *slot = Some(size);
-                }
-                "DOMAIN_MIN" | "DOMAIN_MAX" => {
-                    let values = parse_numbers(strip_comment(rest), line_no)?;
-                    let rgb: [f64; 3] = values
-                        .try_into()
-                        .map_err(|_| syntax(format!("{keyword} needs 3 values")))?;
-                    let slot = if keyword == "DOMAIN_MIN" {
-                        &mut min
-                    } else {
-                        &mut max
-                    };
-                    set_once(slot.is_some())?;
-                    *slot = Some(rgb);
-                }
-                "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
-                    let values = parse_numbers(strip_comment(rest), line_no)?;
-                    let [lo, hi]: [f64; 2] = values
-                        .try_into()
-                        .map_err(|_| syntax(format!("{keyword} needs 2 values")))?;
-                    set_once(min.is_some() || max.is_some())?;
-                    min = Some([lo; 3]);
-                    max = Some([hi; 3]);
-                }
-                other => return Err(syntax(format!("unsupported keyword {other}"))),
-            }
+        let mut parser = Parser::default();
+        for line in text.lines() {
+            parser.line(line)?;
         }
-
-        if surplus > 0 {
-            return Err(CubeError::WrongEntryCount {
-                expected: data.len(),
-                found: data.len() + surplus,
-            });
-        }
-        let domain = Domain {
-            min: min.unwrap_or(Domain::UNIT.min),
-            max: max.unwrap_or(Domain::UNIT.max),
-        };
-        match (size_1d, size_3d) {
-            (Some(_), Some(_)) => Err(CubeError::BothSizes),
-            (None, None) => Err(CubeError::MissingSize),
-            (Some(size), None) => {
-                if data.len() != size {
-                    return Err(CubeError::WrongEntryCount {
-                        expected: size,
-                        found: data.len(),
-                    });
-                }
-                Lut1d::new(data, domain, title).map(CubeLut::OneD)
-            }
-            (None, Some(size)) => Lut3d::new(size, data, domain, title).map(CubeLut::ThreeD),
-        }
+        parser.finish()
     }
 
     /// The `TITLE`, if any.
@@ -458,14 +374,160 @@ pub fn mix(original: [f64; 3], graded: [f64; 3], strength: f64) -> [f64; 3] {
     std::array::from_fn(|c| (1.0 - s) * original[c] + s * graded[c])
 }
 
-/// Table rows the size line calls for, once exactly one (already range-checked) size is
-/// known.
-fn expected_entries(size_1d: Option<usize>, size_3d: Option<usize>) -> Option<usize> {
-    match (size_1d, size_3d) {
-        (Some(n), None) => Some(n),
-        (None, Some(n)) => Some(n * n * n),
-        _ => None,
+/// What the lines of a `.cube` file said so far.
+#[derive(Default)]
+struct Parser {
+    lines: usize,
+    title: Option<String>,
+    size_1d: Option<usize>,
+    size_3d: Option<usize>,
+    min: Option<[f64; 3]>,
+    max: Option<[f64; 3]>,
+    data: Vec<[f64; 3]>,
+    surplus: usize,
+}
+
+impl Parser {
+    fn line(&mut self, line: &str) -> Result<(), CubeError> {
+        self.lines += 1;
+        let line_no = self.lines;
+        let syntax = |message: String| CubeError::Syntax {
+            line: line_no,
+            message,
+        };
+        let line = match line_no {
+            1 => line.strip_prefix('\u{feff}').unwrap_or(line),
+            _ => line,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(());
+        }
+        let (keyword, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .map_or((trimmed, ""), |(k, r)| (k, r.trim()));
+
+        // Data lines start with a number.
+        if keyword.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.')) {
+            let values = parse_numbers(strip_comment(trimmed), line_no)?;
+            let rgb: [f64; 3] = values
+                .try_into()
+                .map_err(|v: Vec<f64>| syntax(format!("expected 3 values, found {}", v.len())))?;
+            // No keyword may follow the table, so its size is known by now or never. Surplus
+            // rows are counted instead of stored: an untrusted file can't make the table grow
+            // past what its size line promised.
+            let expected = match (self.size_1d, self.size_3d) {
+                (Some(n), None) => n,
+                (None, Some(n)) => n * n * n,
+                (Some(_), Some(_)) => return Err(CubeError::BothSizes),
+                (None, None) => return Err(CubeError::MissingSize),
+            };
+            if self.data.len() >= expected {
+                self.surplus += 1;
+            } else {
+                self.data.push(rgb);
+            }
+            return Ok(());
+        }
+        if !self.data.is_empty() {
+            return Err(syntax(format!(
+                "keyword {:?} after table data",
+                shown(keyword)
+            )));
+        }
+
+        let set_once = |slot: bool| {
+            if slot {
+                Err(syntax(format!("duplicate {keyword}")))
+            } else {
+                Ok(())
+            }
+        };
+        match keyword {
+            "TITLE" => {
+                set_once(self.title.is_some())?;
+                self.title = Some(parse_title(rest));
+            }
+            "LUT_1D_SIZE" | "LUT_3D_SIZE" => {
+                let size: usize = strip_comment(rest)
+                    .parse()
+                    .map_err(|_| syntax(format!("invalid {keyword} {:?}", shown(rest))))?;
+                let (slot, max) = if keyword == "LUT_1D_SIZE" {
+                    (&mut self.size_1d, MAX_1D_SIZE)
+                } else {
+                    (&mut self.size_3d, MAX_3D_SIZE)
+                };
+                set_once(slot.is_some())?;
+                if !(2..=max).contains(&size) {
+                    return Err(CubeError::InvalidSize(size));
+                }
+                *slot = Some(size);
+                // At once: both input ranges, which follow, would read as one given twice.
+                if self.size_1d.is_some() && self.size_3d.is_some() {
+                    return Err(CubeError::BothSizes);
+                }
+            }
+            "DOMAIN_MIN" | "DOMAIN_MAX" => {
+                let values = parse_numbers(strip_comment(rest), line_no)?;
+                let rgb: [f64; 3] = values
+                    .try_into()
+                    .map_err(|_| syntax(format!("{keyword} needs 3 values")))?;
+                let slot = if keyword == "DOMAIN_MIN" {
+                    &mut self.min
+                } else {
+                    &mut self.max
+                };
+                set_once(slot.is_some())?;
+                *slot = Some(rgb);
+            }
+            "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                let values = parse_numbers(strip_comment(rest), line_no)?;
+                let [lo, hi]: [f64; 2] = values
+                    .try_into()
+                    .map_err(|_| syntax(format!("{keyword} needs 2 values")))?;
+                set_once(self.min.is_some() || self.max.is_some())?;
+                self.min = Some([lo; 3]);
+                self.max = Some([hi; 3]);
+            }
+            other => {
+                return Err(syntax(format!("unsupported keyword {:?}", shown(other))));
+            }
+        }
+        Ok(())
     }
+
+    fn finish(self) -> Result<CubeLut, CubeError> {
+        let (data, title) = (self.data, self.title);
+        if self.surplus > 0 {
+            return Err(CubeError::WrongEntryCount {
+                expected: data.len(),
+                found: data.len() + self.surplus,
+            });
+        }
+        let domain = Domain {
+            min: self.min.unwrap_or(Domain::UNIT.min),
+            max: self.max.unwrap_or(Domain::UNIT.max),
+        };
+        match (self.size_1d, self.size_3d) {
+            (Some(_), Some(_)) => Err(CubeError::BothSizes),
+            (None, None) => Err(CubeError::MissingSize),
+            (Some(size), None) => {
+                if data.len() != size {
+                    return Err(CubeError::WrongEntryCount {
+                        expected: size,
+                        found: data.len(),
+                    });
+                }
+                Lut1d::new(data, domain, title).map(CubeLut::OneD)
+            }
+            (None, Some(size)) => Lut3d::new(size, data, domain, title).map(CubeLut::ThreeD),
+        }
+    }
+}
+
+/// As much of `s`, from a file that may be anything, as an error message shows.
+fn shown(s: &str) -> &str {
+    s.char_indices().nth(40).map_or(s, |(end, _)| &s[..end])
 }
 
 fn strip_comment(s: &str) -> &str {
@@ -488,7 +550,7 @@ fn parse_numbers(s: &str, line: usize) -> Result<Vec<f64>, CubeError> {
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| CubeError::Syntax {
                     line,
-                    message: format!("invalid number {token:?}"),
+                    message: format!("invalid number {:?}", shown(token)),
                 })
         })
         .collect()
@@ -712,6 +774,14 @@ mod tests {
             err("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n"),
             CubeError::BothSizes
         ));
+        // As Resolve writes a shaper with a 3D LUT.
+        assert!(matches!(
+            err(
+                "LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 0 1\nLUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 1\n\
+                 0 0 0\n1 1 1\n"
+            ),
+            CubeError::BothSizes
+        ));
         assert!(matches!(
             err("LUT_3D_SIZE 1\n0 0 0\n"),
             CubeError::InvalidSize(1)
@@ -772,6 +842,125 @@ mod tests {
             err("LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 1 0\n0 0 0\n1 1 1\n"),
             CubeError::InvalidDomain
         ));
+    }
+
+    /// The file dialog offers every file, and projects name any: a movie is refused for what
+    /// it starts with, not read into memory first.
+    #[test]
+    fn files_that_are_no_lut_are_not_read_whole() {
+        /// Repeats its bytes for ever; panics once far more was asked for than needed.
+        struct Endless(&'static [u8], usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.1 < 4 << 20, "still reading");
+                for b in buf.iter_mut() {
+                    *b = self.0[self.1 % self.0.len()];
+                    self.1 += 1;
+                }
+                Ok(buf.len())
+            }
+        }
+        let io = |source| CubeError::Io {
+            path: PathBuf::new(),
+            source,
+        };
+        for bytes in [
+            &b"\0\0\0\x14ftypqt  \xff\xd8"[..],
+            b"\0\0\0\x14ftypqt  \n\xff\xd8",
+            b"0.1 0.2 0.3\n",
+            b"\0",
+            b"0\0\0\0",
+            b"-----",
+        ] {
+            let e = CubeLut::read(BufReader::new(Endless(bytes, 0)), io).unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    CubeError::Syntax { line: 1, .. } | CubeError::MissingSize
+                ),
+                "{e}"
+            );
+            assert!(e.to_string().len() < 200, "{e}");
+        }
+    }
+
+    /// Resolve, Adobe and others order and space their files differently.
+    #[test]
+    fn reads_files_as_other_programs_write_them() {
+        for (head, eol, title) in [
+            (
+                "TITLE \"Generated by Resolve\"\nLUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.0 1.0\n\n",
+                "\n",
+                Some("Generated by Resolve"),
+            ),
+            (
+                "\u{feff}#Created by: Adobe\r\n#Copyright: \r\nTITLE \"Film\"\r\n\r\n#LUT size\r\n\
+                 LUT_3D_SIZE 2\r\n\r\n#data domain\r\nDOMAIN_MIN 0.0 0.0 0.0\r\n\
+                 DOMAIN_MAX 1.0 1.0 1.0\r\n\r\n#LUT data points\r\n",
+                "\r\n",
+                Some("Film"),
+            ),
+            (
+                "\n \t\nLUT_3D_SIZE\t2\nTITLE\tFilm look\n",
+                " \n",
+                Some("Film look"),
+            ),
+            (
+                &format!("#{}\nLUT_3D_SIZE  2 \n", "x".repeat(100_000)),
+                "\n",
+                None,
+            ),
+        ] {
+            for sep in [" ", "\t", "   "] {
+                let mut text = String::from(head);
+                for i in 0..8u8 {
+                    let [r, g, b] = [0, 1, 2].map(|bit| f64::from(i >> bit & 1));
+                    text += &format!("{r:.6e}{sep}{g:.6}{sep}{b:E}{eol}");
+                }
+                let read = CubeLut::read(text.as_bytes(), |e| panic!("{e}")).unwrap();
+                assert_eq!(read, CubeLut::parse(&text).unwrap());
+                assert_eq!(read.title(), title);
+                let CubeLut::ThreeD(lut) = read else {
+                    panic!("expected 3D");
+                };
+                assert_eq!(lut.table(), Lut3d::identity(2).unwrap().table());
+                assert_eq!(lut.domain(), Domain::UNIT);
+            }
+        }
+    }
+
+    /// The export shows these messages.
+    #[test]
+    fn errors_show_only_the_start_of_what_is_wrong() {
+        let long = "9\u{1}é".repeat(10_000);
+        for text in [
+            long.clone(),
+            format!("x{long}"),
+            format!("LUT_3D_SIZE {long}"),
+            format!("DOMAIN_MIN 0 0 {long}"),
+            format!("LUT_1D_SIZE 2\n0 0 {long}"),
+            format!("LUT_1D_SIZE 2\n0 0 0\nx{long}"),
+        ] {
+            let e = CubeLut::parse(&text).unwrap_err();
+            let line = text.lines().count();
+            assert!(
+                matches!(e, CubeError::Syntax { line: l, .. } if l == line),
+                "{e}"
+            );
+            assert!(e.to_string().len() < 300, "{e}");
+        }
+    }
+
+    #[test]
+    fn titles_and_comments_come_in_any_encoding() {
+        // "Café" and a copyright sign as Windows writes them in Western Europe.
+        let file = b"TITLE \"Caf\xe9\"\r\n# \xa9 2026\r\nLUT_1D_SIZE 2\r\n0 0 0\r\n1 1 1";
+        let lut = CubeLut::read(&file[..], |e| panic!("{e}")).unwrap();
+        assert_eq!(lut.title(), Some("Caf\u{fffd}"));
+        assert!(matches!(lut, CubeLut::OneD(l) if l.size() == 2));
+        // Numbers don't.
+        let e = CubeLut::read(&b"LUT_1D_SIZE 2\n0 0 \xb2\n1 1 1\n"[..], |e| panic!("{e}"));
+        assert!(matches!(e, Err(CubeError::Syntax { line: 2, .. })));
     }
 
     #[test]

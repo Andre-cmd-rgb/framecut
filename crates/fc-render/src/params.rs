@@ -11,7 +11,7 @@ use fc_color::{
 use crate::{PlaneSetup, UvTransform};
 
 /// Number of `vec4<f32>` in the shader's `Params` struct.
-pub const PARAM_VEC4S: usize = 25;
+pub const PARAM_VEC4S: usize = 27;
 
 /// The shader's uniform block, laid out exactly like `Params` in `grade.wgsl`.
 #[repr(C)]
@@ -44,10 +44,12 @@ pub(crate) mod idx {
     pub const LUT_MIN: usize = 22;
     pub const LUT_MAX: usize = 23;
     pub const SHOULDER: usize = 24;
+    pub const LUMA_BOX: usize = 25;
+    pub const CHROMA_BOX: usize = 26;
 
     /// `(field name in grade.wgsl, index)` for every constant above, for the layout test.
     #[cfg(test)]
-    pub const ALL: [(&str, usize); 17] = [
+    pub const ALL: [(&str, usize); 19] = [
         ("fmt", LAYOUT),
         ("levels", LEVELS),
         ("yuv0", YUV),
@@ -65,6 +67,8 @@ pub(crate) mod idx {
         ("lut_min", LUT_MIN),
         ("lut_max", LUT_MAX),
         ("shoulder", SHOULDER),
+        ("luma_box", LUMA_BOX),
+        ("chroma_box", CHROMA_BOX),
     ];
 }
 
@@ -238,10 +242,11 @@ fn finite_or(v: f64, fallback: f64) -> f64 {
 /// The code levels follow the decoded frame's bit depth (`planes.bit_depth`), which is what
 /// the shader reads; `color.yuv.depth` is only used if that depth is out of range.
 ///
-/// `chroma_texels` is the allocated size of the chroma texture, used to position chroma
-/// samples. Chroma is assumed sited as H.264 and HEVC default to (chroma location
-/// "left"): 4:2:0 and 4:2:2 chroma sits horizontally on the even luma columns, and 4:2:0
-/// chroma vertically halfway between its two luma rows.
+/// `texture` is the allocated size of the luma texture, which may be larger than the picture
+/// `uv` covers: nothing around that is ever read. It also positions chroma samples. Chroma is
+/// assumed sited as H.264 and HEVC default to (chroma location "left"): 4:2:0 and 4:2:2 chroma
+/// sits horizontally on the even luma columns, and 4:2:0 chroma vertically halfway between its
+/// two luma rows.
 ///
 /// `dither_bits` is the bit depth of the target the shader output is quantized to (1 to
 /// 16); `None` or an out-of-range depth disables dither.
@@ -254,7 +259,7 @@ pub fn build_params(
     grade: &GradeSettings,
     output: OutputEncoding,
     uv: UvTransform,
-    chroma_texels: (u32, u32),
+    texture: (u32, u32),
     dither_bits: Option<u8>,
 ) -> Result<ShaderParams, ParamsError> {
     let mut p = [[0.0f32; 4]; PARAM_VEC4S];
@@ -343,14 +348,45 @@ pub fn build_params(
     }
 
     let left_sited = planes.chroma_div.0 == 2;
-    let off_x = if left_sited && chroma_texels.0 > 0 {
-        0.25 / chroma_texels.0 as f32
+    let chroma_width = planes.plane_size(1, texture.0, texture.1).0;
+    let off_x = if left_sited && chroma_width > 0 {
+        0.25 / chroma_width as f32
     } else {
         0.0
     };
     p[idx::UV0] = [uv.a, uv.b, uv.tx, off_x];
     p[idx::UV1] = [uv.c, uv.d, uv.ty, 0.0];
+    let columns = readable([uv.tx, uv.tx + uv.a + uv.b], texture.0, planes.chroma_div.0);
+    let rows = readable([uv.ty, uv.ty + uv.c + uv.d], texture.1, planes.chroma_div.1);
+    for (i, at) in [idx::LUMA_BOX, idx::CHROMA_BOX].into_iter().enumerate() {
+        p[at] = [columns[i][0], rows[i][0], columns[i][1], rows[i][1]];
+    }
     Ok(ShaderParams(p))
+}
+
+/// Along one axis of a texture of `size` texels: the first and last uv at which linear
+/// filtering reads only texels of the picture between the uv `edges`, for luma and for chroma
+/// (one texel for `div` of luma). At the texture's own edges the sampler does it.
+fn readable(edges: [f32; 2], size: u32, div: u32) -> [[f32; 2]; 2] {
+    let texel = |uv: f32| (f64::from(uv) * f64::from(size)).round().max(0.0) as u32;
+    let (a, b) = (texel(edges[0]), texel(edges[1]));
+    let (from, to) = (a.min(b), a.max(b).max(a.min(b) + 1));
+    [1, div].map(|div| {
+        let (from, to, size) = (from / div, to.div_ceil(div), size.div_ceil(div));
+        let uv = |texels: f64| (texels / f64::from(size)) as f32;
+        [
+            if from == 0 {
+                0.0
+            } else {
+                uv(f64::from(from) + 0.5)
+            },
+            if to >= size {
+                1.0
+            } else {
+                uv(f64::from(to) - 0.5)
+            },
+        ]
+    })
 }
 
 #[cfg(test)]
@@ -390,7 +426,7 @@ mod tests {
         .unwrap()
     }
 
-    fn chroma_offsets(planes: &PlaneSetup, chroma_texels: (u32, u32)) -> (f32, f32) {
+    fn chroma_offsets(planes: &PlaneSetup, texture: (u32, u32)) -> (f32, f32) {
         let color = ColorSetup::from_profile(
             fc_color::ProfileRegistry::with_builtins()
                 .get("rec709")
@@ -405,7 +441,7 @@ mod tests {
             &GradeSettings::default(),
             OutputEncoding::Rec709,
             UvTransform::new(0, (1.0, 1.0)),
-            chroma_texels,
+            texture,
             None,
         )
         .unwrap();
@@ -422,7 +458,7 @@ mod tests {
             setup_for("p010le", Cs::Cs420),
             setup_for("yuv422p10le", Cs::Cs422),
         ] {
-            let (ox, oy) = chroma_offsets(&planes, (w / 2, 540));
+            let (ox, oy) = chroma_offsets(&planes, (w, 1080));
             assert_eq!(
                 oy, 0.0,
                 "4:2:0 chroma is centered vertically; 4:2:2 is not subsampled"
@@ -439,6 +475,110 @@ mod tests {
         // 4:4:4 has no offset.
         let full = setup_for("yuv444p10le", Cs::Cs444);
         assert_eq!(chroma_offsets(&full, (w, 1080)), (0.0, 0.0));
+    }
+
+    /// A decoder's surface is larger than its picture, and what lies around that is anything.
+    #[test]
+    fn no_texel_around_the_picture_is_read() {
+        use fc_media::Rect;
+        // The texels linear filtering reads at `uv` on an axis of `size`.
+        let reads = |uv: f32, size: u32| {
+            let at = (f64::from(uv) * f64::from(size) - 0.5).clamp(0.0, f64::from(size - 1));
+            // Filters have some 8 bits of weight.
+            let at = (at * 256.0).round() / 256.0;
+            (at.floor() as u32, at.ceil() as u32)
+        };
+        let color = ColorSetup::from_profile(
+            fc_color::ProfileRegistry::with_builtins()
+                .get("rec709")
+                .unwrap(),
+            None,
+            None,
+            BitDepth::TEN,
+        );
+        let planes = setup_for("p010le", fc_media::ChromaSubsampling::Cs420);
+        for ((x, y), (width, height), texture) in [
+            ((0, 0), (1920, 1080), (1920, 1088)),
+            ((0, 0), (3840, 2160), (3840, 2176)),
+            ((0, 0), (1080, 1920), (1088, 1920)),
+            ((0, 0), (1920, 1080), (1920, 1080)),
+            ((0, 0), (853, 479), (896, 512)),
+            ((8, 6), (640, 360), (704, 384)),
+            ((3, 5), (1, 1), (16, 16)),
+        ] {
+            let visible = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            for rotation in [0, 90, 180, 270] {
+                let uv = crate::place(visible, texture, rotation, (1, 1), (1920, 1080)).uv;
+                let grade = GradeSettings::default();
+                let out = OutputEncoding::Rec709;
+                let p = build_params(&planes, &color, &grade, out, uv, texture, None).unwrap();
+                let chroma = planes.plane_size(1, texture.0, texture.1);
+                for (at, div, size) in [(idx::LUMA_BOX, 1, texture), (idx::CHROMA_BOX, 2, chroma)] {
+                    let b = p.0[at];
+                    for (lo, hi, from, len, size) in [
+                        (b[0], b[2], x, width, size.0),
+                        (b[1], b[3], y, height, size.1),
+                    ] {
+                        let (first, last) = (from / div, (from + len - 1) / div);
+                        assert!(lo <= hi, "{visible:?} in {texture:?}");
+                        // The outermost texels whole, and nothing beyond them.
+                        assert_eq!(
+                            reads(lo, size),
+                            (first, first),
+                            "{visible:?} in {texture:?}"
+                        );
+                        assert_eq!(reads(hi, size), (last, last), "{visible:?} in {texture:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without anything around the picture the limits are the texture's edges, where the sampler
+    /// clamps anyway: such a picture reads exactly the texels it would without them.
+    #[test]
+    fn a_picture_that_fills_its_texture_is_not_limited() {
+        use fc_media::ChromaSubsampling as Cs;
+        let color = ColorSetup::from_profile(
+            fc_color::ProfileRegistry::with_builtins()
+                .get("rec709")
+                .unwrap(),
+            None,
+            None,
+            BitDepth::TEN,
+        );
+        let grade = GradeSettings::default();
+        let setups = [
+            setup_for("p010le", Cs::Cs420),
+            setup_for("yuv422p10le", Cs::Cs422),
+            setup_for("yuv444p10le", Cs::Cs444),
+        ];
+        let small = (1..=24).flat_map(|w| (1..=24).map(move |h| (w, h)));
+        let large = (25..=8192).step_by(7).map(|w| (w, w * 9 / 16));
+        for (width, height) in small.chain(large) {
+            let whole = fc_media::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let size = (width, height);
+            for rotation in [0, 90, 180, 270] {
+                let uv = crate::place(whole, size, rotation, (1, 1), (1920, 1080)).uv;
+                for planes in &setups {
+                    let out = OutputEncoding::Rec709;
+                    let p = build_params(planes, &color, &grade, out, uv, size, None).unwrap();
+                    for at in [idx::LUMA_BOX, idx::CHROMA_BOX] {
+                        assert_eq!(p.0[at], [0.0, 0.0, 1.0, 1.0], "{size:?} turned {rotation}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

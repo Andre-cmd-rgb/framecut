@@ -80,7 +80,7 @@ fn compare(
         &look.grade,
         look.output,
         UvTransform::new(0, (1.0, 1.0)),
-        (cpu_frame.width / 2, cpu_frame.height / setup.chroma_div.1),
+        (cpu_frame.width, cpu_frame.height),
         None,
     )
     .unwrap();
@@ -544,10 +544,9 @@ fn footage_dissolve_matches_cpu() {
 
     // Each side's signal from the software frames' codes at the same pixel, limited to 0-1.
     let setup = PlaneSetup::for_layout(&sw_a.layout).unwrap();
-    let chroma = (w / 2, h / setup.chroma_div.1);
     let identity = UvTransform::new(0, (1.0, 1.0));
-    let pa = source_params(&setup, &color, &ga, identity, chroma).unwrap();
-    let pb = source_params(&setup, &color, &gb, identity, chroma).unwrap();
+    let pa = source_params(&setup, &color, &ga, identity, (w, h)).unwrap();
+    let pb = source_params(&setup, &color, &gb, identity, (w, h)).unwrap();
     let codes = |f: &VideoFrame, x: usize, y: usize| {
         let FrameData::Cpu(planes) = &f.data else {
             panic!("cpu frame")
