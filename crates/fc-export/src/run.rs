@@ -6,6 +6,7 @@
 //! 16-bit picture is 66 MB) and makes the faster side wait for the slower one instead of
 //! spinning. Nothing polls: both sides block on the queue.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 use fc_core::{ClipId, FrameRate, MediaId, Rational, Time};
 use fc_media::{
     AudioFormat, DamagePolicy, DecodePath, DecodePreferences, EncodePreferences, EncoderInfo,
-    HardwarePreference, MediaError, MediaWriter, Rgba16Picture, VideoSession, VideoSessionInfo,
-    WriteSummary, WriterTimes,
+    HardwarePreference, MediaError, MediaWriter, ProviderRegistry, Rgba16Picture, VideoSession,
+    VideoSessionInfo, WriteSummary, WriterTimes,
 };
 use fc_playback::TimelineAudio;
 use fc_playback::plan::{
@@ -29,7 +30,7 @@ use fc_playback::plan::{
 use fc_power::CompositionLimits;
 use fc_titles::TitleCache;
 
-use crate::coverage::coverage_gap;
+use crate::coverage::{Span, coverage_gap};
 use crate::files::{TempFile, file_name, publish_job, remove_temp, reserve_temp, sync_parent};
 use crate::job::sample_at;
 use crate::preflight::{Ready, clip_name, in_parallel, preflight, timeline_time};
@@ -851,8 +852,11 @@ impl Emitter<'_> {
 struct Decoders<'a> {
     run: &'a Run<'a>,
     pool: CursorPool,
-    /// Picture lengths of streams whose frames don't say.
-    picture_length: &'a HashMap<MediaId, Time>,
+    /// Where the pictures of each source start and end.
+    spans: &'a HashMap<MediaId, Span>,
+    /// The last hole found between two pictures of each source that the file itself has. A
+    /// clip shows a hole for several frames.
+    holes: HashMap<MediaId, (Time, Time)>,
     /// How each source decodes, for the report.
     used: Vec<String>,
 }
@@ -882,7 +886,8 @@ impl<'a> Decoders<'a> {
         Decoders {
             run,
             pool,
-            picture_length: &ready.picture_length,
+            spans: &ready.spans,
+            holes: HashMap::new(),
             used: Vec::new(),
         }
     }
@@ -918,17 +923,30 @@ impl<'a> Decoders<'a> {
                 Err(e) => return Err(missing(path, e.to_string())),
             };
             // A picture held over time it doesn't cover would export as a frozen film that
-            // validation can't tell from a real one: stop, and say which clip and when.
+            // validation can't tell from a real one: stop, and say which clip and when. A
+            // file cut without encoding is made that way.
             let cursor = self.pool.cursor(request.run);
             let len = picture
                 .frame
                 .frame()
                 .duration
                 .filter(|d| *d > Time::ZERO)
-                .or_else(|| self.picture_length.get(&request.media).copied());
+                .or_else(|| self.spans.get(&request.media).map(|s| s.len));
             let next = cursor.and_then(|c| c.next_pts());
-            if let Some(why) = coverage_gap(picture.actual_pts, len, next, request.wanted_pts) {
-                return Err(missing(path, why));
+            let (pts, wanted) = (picture.actual_pts, request.wanted_pts);
+            if let Some(why) = coverage_gap(pts, len, next, wanted) {
+                let span = self.spans.get(&request.media);
+                let made_so = match next {
+                    Some(next) => {
+                        let hole = self.holes.entry(request.media);
+                        is_hole(hole, &self.run.ctx.providers, source, (pts, next))
+                            .map_err(|e| fail(path, "can't be read at", e.to_string()))?
+                    }
+                    None => span.is_some_and(|s| pts >= s.last && s.holds_last(wanted)),
+                };
+                if !made_so {
+                    return Err(missing(path, why));
+                }
             }
             if let Some(cursor) = cursor {
                 let how = describe(cursor.info(), source);
@@ -939,6 +957,28 @@ impl<'a> Decoders<'a> {
             slot.pictures[i] = PictureState::Ready(picture);
         }
         Ok(())
+    }
+}
+
+/// Whether the file of `source` itself has nothing between the pictures at these two times.
+/// `known` is the last hole found in it.
+fn is_hole(
+    known: Entry<'_, MediaId, (Time, Time)>,
+    providers: &ProviderRegistry,
+    source: &SourceEntry,
+    hole: (Time, Time),
+) -> Result<bool, MediaError> {
+    if matches!(&known, Entry::Occupied(known) if *known.get() == hole) {
+        return Ok(true);
+    }
+    let file = &source.resolved;
+    match providers.is_gap(&file.path, file.stream, hole.0, hole.1) {
+        Ok(true) => {
+            known.insert_entry(hole);
+            Ok(true)
+        }
+        Ok(false) | Err(MediaError::Unsupported(_)) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

@@ -1,6 +1,7 @@
 //! The preview and the export show the same picture at every frame: a timeline of files whose
-//! timestamps are exact, rounded and uneven, at other rates than its own, with speed changes,
-//! transitions, layers, titles and a proxy, seeked to and played with the engine, then exported.
+//! timestamps are exact, rounded and uneven, or have holes, at other rates than its own, with
+//! speed changes, transitions, layers, titles and a proxy, seeked to and played with the engine,
+//! then exported.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,9 @@ fn ntsc(rate: i64) -> FrameRate {
 // Files
 // ----------------------------------------------------------------------------------------
 
+/// Frames the cut file declares: more than one past its last picture.
+const CUT: i64 = 33;
+
 /// A file of nothing but timestamps. Its pictures say which file and which one they are: the
 /// width and `visible.x`.
 #[derive(Debug)]
@@ -52,6 +56,8 @@ struct Clip {
     stamps: Vec<Time>,
     /// Its rate, when its pictures are due evenly.
     rate: Option<FrameRate>,
+    /// How long it says each picture is shown, where that isn't until the next one.
+    shown: Option<Time>,
 }
 
 fn layout() -> PixelLayout {
@@ -99,6 +105,7 @@ impl Clip {
             stream,
             stamps,
             rate: even.then_some(rate),
+            shown: None,
         }
     }
 
@@ -118,12 +125,26 @@ impl Clip {
         Clip::new(id, base, FrameRate::FPS_30, stamps.collect(), false)
     }
 
+    /// Cut without encoding: 30 pictures at 24 a second, three missing before the last one, in
+    /// a file that says it is [`CUT`] long.
+    fn cut(id: u32) -> Clip {
+        let (base, rate) = (TimeBase::new(1, 24_000), FrameRate::FPS_24);
+        let there = (0..30).filter(|n| !(26..29).contains(n));
+        let stamps = there.map(|n| rate.time_of_frame(n)).collect();
+        let mut clip = Clip::new(id, base, rate, stamps, true);
+        clip.rate = None;
+        clip.shown = Some(rate.frame_duration());
+        clip.stream.duration = Some(rate.time_of_frame(CUT));
+        clip
+    }
+
     fn picture(&self, n: usize) -> VideoFrame {
         let next = self.stamps.get(n + 1);
+        let until_next = next.map(|next| *next - self.stamps[n]);
         VideoFrame {
             stream: 0,
             pts: self.stamps[n],
-            duration: next.map(|next| *next - self.stamps[n]),
+            duration: self.shown.or(until_next),
             width: self.id,
             height: 1,
             visible: Rect {
@@ -199,6 +220,10 @@ impl MediaProvider for Clips {
             last: stamps[stamps.len() - 1],
             last_duration: None,
         })
+    }
+    fn is_gap(&self, path: &Path, _: u32, after: Time, before: Time) -> Result<bool, MediaError> {
+        let stamps = &self.get(path)?.stamps;
+        Ok(stamps.windows(2).any(|w| w == [after, before]))
     }
     fn open_video(
         &self,
@@ -476,7 +501,7 @@ impl Tl {
     }
 }
 
-/// Every kind of file and of clip, 270 frames at `rate`.
+/// Every kind of file and of clip, over 270 frames at `rate`.
 fn timeline(dir: &Path, rate: FrameRate) -> (Arc<Sequence>, Files) {
     let ms = TimeBase::new(1, 1000);
     let files = [
@@ -504,6 +529,7 @@ fn timeline(dir: &Path, rate: FrameRate) -> (Arc<Sequence>, Files) {
             "camera_proxy.mp4",
             Clip::even(4, TimeBase::new(1, 90_000), ntsc(24), Time::ZERO),
         ),
+        ("trimmed.mp4", Clip::cut(5)),
     ];
     let mut p = Project::new();
     p.add_sequence("t", rate);
@@ -518,6 +544,7 @@ fn timeline(dir: &Path, rate: FrameRate) -> (Arc<Sequence>, Files) {
     let sport = add("sport.mov", None);
     let phone = add("phone.mp4", None);
     let camera = add("camera.mov", Some("camera_proxy.mp4"));
+    let trimmed = add("trimmed.mp4", None);
     let track = Edit::AddTrack {
         kind: TrackKind::Video,
         index: None,
@@ -540,6 +567,10 @@ fn timeline(dir: &Path, rate: FrameRate) -> (Arc<Sequence>, Files) {
     t.add(0, film, stamp(101), 30, one);
     let h = t.add(0, film, stamp(200), 30, half);
     t.add(0, sport, t.f(40), 30, Rational::new(5, 4));
+    // All of a file as long as it says, as projects from before its pictures were measured.
+    let declared = FrameRate::FPS_24.time_of_frame(CUT);
+    let all = rate.frame_at(declared, Rounding::Down);
+    t.add(0, trimmed, Time::ZERO, all, one);
     t.join(a, TransitionKind::CrossDissolve, 12);
     t.join(c, TransitionKind::CrossDissolve, 10);
     t.join(e, TransitionKind::DipToBlack, 8);

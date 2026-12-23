@@ -1,5 +1,6 @@
 //! Whether a source's pictures cover the time a clip shows, so an export never holds one
-//! picture over time it doesn't cover.
+//! picture over time it doesn't cover, unless the file was made that way: then every player
+//! and the preview hold it too, and there is nothing to copy again.
 
 use fc_core::{Rational, Time};
 
@@ -54,6 +55,36 @@ pub(crate) fn coverage_gap(
     }
 }
 
+/// Where a source's pictures start and end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub first: Time,
+    pub last: Time,
+    /// How long the last picture is shown, and any that doesn't say.
+    pub len: Time,
+    /// Where the stream says it ends, unless the file was cut off.
+    pub declared: Option<Time>,
+}
+
+impl Span {
+    /// Whether the last picture is still on screen at `t`: for as long as one more, which
+    /// [`coverage_gap`] allows too, and up to where the stream says it ends. Clips used to be
+    /// as long as that, whether there were pictures up to there or not.
+    pub fn holds_last(&self, t: Time) -> bool {
+        t < self.last + self.len + self.len || self.declared.is_some_and(|end| t < end)
+    }
+
+    /// Why no picture belongs at source time `t`, if `t` is before the first or after the
+    /// last one. Between them only decoding can tell.
+    pub fn gap(&self, t: Time) -> Option<String> {
+        match t < self.first {
+            true => coverage_gap(self.first, Some(self.len), None, t),
+            false if self.holds_last(t) => None,
+            false => coverage_gap(self.last, Some(self.len), None, t),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +136,26 @@ mod tests {
         // Without a duration nothing can be told.
         assert_eq!(coverage_gap(f(10), None, None, f(40)), None);
         assert_eq!(coverage_gap(f(10), Some(Time::ZERO), None, f(40)), None);
+    }
+
+    #[test]
+    fn the_last_picture_is_held_as_long_as_the_file_says() {
+        let span = |declared: Option<Time>| Span {
+            first: f(2),
+            last: f(20),
+            len: f(1),
+            declared,
+        };
+        // To the end of the last picture and one more, like any other.
+        for whole in [span(None), span(Some(f(21))), span(Some(f(3)))] {
+            let gaps = (0..=24).map(|n| whole.gap(f(n)).is_some());
+            let gaps: Vec<i64> = (0..).zip(gaps).filter(|g| g.1).map(|g| g.0).collect();
+            assert_eq!(gaps, [0, 22, 23, 24], "{whole:?}");
+        }
+        assert!(span(None).gap(f(22)).unwrap().contains("end at 0.700 s"));
+        // The stream says it goes on.
+        let longer = span(Some(f(24)));
+        assert_eq!(longer.gap(f(23)), None);
+        assert!(longer.gap(f(24)).is_some());
     }
 }
