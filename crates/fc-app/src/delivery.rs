@@ -35,7 +35,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::export_checks::{
-    self, CheckCache, Checked, Found, Known, MediaFacts, Problem, Request, Snapshot,
+    self, CheckCache, Checked, Found, MediaFacts, Problem, Request, Snapshot,
 };
 use crate::export_queue::{
     Activity, Change, ExportQueue, Job, JobId, JobState, Outcome, RowAction, clock, quit_question,
@@ -43,8 +43,7 @@ use crate::export_queue::{
 };
 use crate::export_run::{self, Current, NewFiles, RunEvent, Running, Start};
 use crate::library::Library;
-use crate::media::Marks;
-use crate::media_problems::ProblemKind;
+use crate::media::{Marks, MediaItem, SourceState};
 use crate::notice::Notice;
 use crate::project_commands::Then;
 use crate::ui::focus::show_focused_next;
@@ -217,7 +216,6 @@ struct CheckKey {
     generation: u64,
     seq: usize,
     library: u64,
-    importing: bool,
     range: Range<Time>,
     preset: Preset,
     folder: PathBuf,
@@ -261,8 +259,6 @@ pub struct Deliver {
     /// What the page needs an answer for: `checked`'s question, unless a check runs.
     wanted: Option<CheckKey>,
     check_task: Option<Task<()>>,
-    /// Looks which files are missing, to relink them.
-    relink_task: Option<Task<()>>,
     cache: Arc<Mutex<CheckCache>>,
     own_files: Option<OwnFiles>,
     /// The press of an export button that is being checked.
@@ -330,7 +326,6 @@ impl Deliver {
             checked: None,
             wanted: None,
             check_task: None,
-            relink_task: None,
             cache: Arc::default(),
             own_files: None,
             press: None,
@@ -354,6 +349,17 @@ impl Deliver {
     /// A press of an export button is being checked: a second one would add it twice.
     pub fn is_checking_press(&self) -> bool {
         self.press.is_some()
+    }
+
+    /// Another project is open. What the user said about the film on the page was about the one
+    /// before: which file it may replace, and to export all of it in spite of the marks. The
+    /// queue is every project's, and stays.
+    pub(crate) fn project_replaced(&mut self) {
+        self.replace = None;
+        self.entire_for = None;
+        self.checked = None;
+        self.wanted = None;
+        self.check_task = None;
     }
 
     /// The preset the page has chosen.
@@ -393,30 +399,19 @@ fn own_files(project: &Project, more: Vec<PathBuf>, file: Option<&Path>) -> Arc<
     files.into()
 }
 
-/// What the app knows about the sources of `project` now.
-pub(crate) fn media_facts(project: &Project, library: &Library) -> HashMap<MediaId, MediaFacts> {
-    let reading = library.is_importing();
-    let profiles = library.profiles();
+/// What the app knows about the sources of `project` now: what the browser (`media`) and the
+/// catalog have of them.
+pub(crate) fn media_facts(
+    project: &Project,
+    media: &[MediaItem],
+    library: &Library,
+) -> HashMap<MediaId, MediaFacts> {
+    let states: HashMap<MediaId, &SourceState> = media.iter().map(|m| (m.id, &m.state)).collect();
     let facts = project.media().iter().map(|m| {
-        let known = match library.catalog.get(m.id()) {
-            Some(entry) => {
-                let diagnosis = entry.profile_diagnosis(profiles);
-                let why = diagnosis.explanation();
-                Known::Colors {
-                    gate: diagnosis.export_gate(),
-                    // What the preview does about it is not what matters here.
-                    why: why.split(';').next().unwrap_or_default().to_string(),
-                }
-            }
-            None if reading => Known::Reading,
-            None => Known::Nothing,
-        };
-        let facts = MediaFacts {
-            name: crate::project_file::name_of(&m.path),
-            path: m.path.clone(),
-            known,
-        };
-        (m.id(), facts)
+        let id = m.id();
+        let state = states.get(&id).copied();
+        let entry = library.catalog.get(id);
+        (id, MediaFacts::of(m, state, entry, library.profiles()))
     });
     facts.collect()
 }
@@ -674,7 +669,7 @@ impl Workspace {
                 range,
                 marked,
                 resolver,
-                media: Arc::new(media_facts(&self.project, &self.library)),
+                media: Arc::new(media_facts(&self.project, &self.media, &self.library)),
                 protected: self.project_files(),
             },
             preset: self.deliver.preset(),
@@ -685,29 +680,21 @@ impl Workspace {
         }
     }
 
-    /// The button beside "clips are offline": looks for the files, and opens the review to
-    /// relink those that aren't there. Files that are back need nothing.
+    /// The button beside "clips are offline": the review of what the media browser misses,
+    /// which looked at the files when the check found them gone.
     pub fn relink_for_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let looking = self.media_problems(self.seq, cx);
-        let file = self.file.id();
-        self.deliver.relink_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let problems = looking.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.deliver.relink_task = None;
-                if this.file.id() != file {
-                    return; // Another project was opened meanwhile.
-                }
-                let mut files = problems.iter().filter(|p| p.kind == ProblemKind::Source);
-                match (files.next(), files.next()) {
-                    (Some(one), None) => this.solve_problem(one, window, cx),
-                    (Some(_), Some(_)) => this.relink_missing(window, cx),
-                    (None, _) => this.show_message("The files are there again.", false, cx),
-                }
-                // Looks at the files again.
-                this.deliver.window_rev += 1;
-                cx.notify();
-            });
-        }));
+        let reading = |m: &MediaItem| m.state == SourceState::Checking;
+        if self.media.iter().any(|m| m.state.is_offline()) {
+            self.relink_missing(window, cx);
+        } else if self.bin.look_task.is_some() || self.media.iter().any(reading) {
+            self.show_message("Still looking for the files\u{2026}", false, cx);
+        } else {
+            self.show_message("The files are there again.", false, cx);
+        }
+        // Looks at the files again.
+        self.look_at_sources(cx);
+        self.deliver.window_rev += 1;
+        cx.notify();
     }
 
     fn check_key(&self) -> CheckKey {
@@ -716,7 +703,6 @@ impl Workspace {
             generation: self.file.generation(),
             seq: self.seq,
             library: self.library_rev,
-            importing: self.library.is_importing(),
             range: self.export_range().0,
             preset: self.deliver.preset(),
             folder: self.export_folder(),
@@ -751,6 +737,10 @@ impl Workspace {
                 // The file it was ticked for is gone, changed or not the one with the name.
                 if !checked.replaces && this.deliver.replace == key.replace {
                     this.deliver.replace = None;
+                }
+                if checked.misses_sources() {
+                    // The browser says so too, and offers to relink them.
+                    this.look_at_sources(cx);
                 }
                 this.deliver.checked = Some(checked);
                 if this.deliver.wanted.as_ref() != Some(&key) {
@@ -859,6 +849,9 @@ impl Workspace {
         why: &str,
         cx: &mut Context<Self>,
     ) {
+        if checked.misses_sources() {
+            self.look_at_sources(cx);
+        }
         if self.check_key() == asked {
             self.deliver.checked = Some(checked);
             self.deliver.wanted = Some(asked);
@@ -934,7 +927,7 @@ impl Workspace {
         request.reserved = self.deliver.queue.reserved(Some(id));
         let current = (request.snapshot.file == self.file.id()).then(|| Current {
             resolver: self.resolver.clone(),
-            media: Arc::new(media_facts(&self.project, &self.library)),
+            media: Arc::new(media_facts(&self.project, &self.media, &self.library)),
         });
         self.exports_follow_files();
         let start = Start {

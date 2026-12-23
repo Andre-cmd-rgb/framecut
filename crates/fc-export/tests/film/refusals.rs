@@ -792,6 +792,106 @@ fn luts_changed_during_an_export_change_nothing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Draws on the CPU; something else happens on the machine once the first frame has started.
+struct Meanwhile<F> {
+    cpu: CpuFrameRenderer,
+    then: Option<F>,
+}
+
+impl<F: FnOnce()> FrameRenderer for Meanwhile<F> {
+    fn device(&self) -> Option<Arc<dyn GpuDevice>> {
+        None
+    }
+    fn begin_plan(&mut self, plan: &FramePlan<'_>) -> Result<(), String> {
+        if let Some(then) = self.then.take() {
+            then();
+        }
+        self.cpu.begin_plan(plan)
+    }
+    fn finish(&mut self, out: &mut Vec<u16>) -> Result<(), String> {
+        self.cpu.finish(out)
+    }
+    fn describe(&self) -> String {
+        "not alone".into()
+    }
+}
+
+/// Something gave a source a new date while the export ran (a sync tool, a drive that keeps
+/// local time): it is the same footage, and the film is done.
+#[test]
+fn a_source_with_a_new_date_is_still_the_source() {
+    let dir = scratch("touched");
+    let path = small("only.mov", 6).write(&dir);
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let media = e.media(&path);
+    e.place(&[v1], media, 0, 0, 6);
+    let (seq, ctx) = e.finish();
+    let ctx = ExportContext {
+        providers: providers(),
+        ..ctx
+    };
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut renderer = Meanwhile {
+        cpu: CpuFrameRenderer::new(1),
+        then: Some(|| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let hour = std::time::Duration::from_secs(3600);
+            file.set_modified(before + hour).unwrap();
+        }),
+    };
+    let out = dir.join("film.mov");
+    let cancel = CancelToken::new();
+    let r = fc_export::export(&job(&seq, &out), &ctx, &mut renderer, None, &cancel);
+    assert_eq!(r.unwrap().output, out);
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The other file has the same shape, so it opens and decodes like the source.
+#[test]
+fn a_source_replaced_during_an_export_is_not_exported() {
+    let dir = scratch("swapped");
+    let first = small("first.mov", 8).write(&dir);
+    let second = small("second.mov", 8).write(&dir);
+    let mut e = Edits::new();
+    let v1 = e.track(TrackKind::Video);
+    let (a, b) = (e.media(&first), e.media(&second));
+    e.place(&[v1], a, 0, 0, 8);
+    e.place(&[v1], b, 0, 8, 8);
+    let (seq, ctx) = e.finish();
+    let ctx = ExportContext {
+        providers: providers(),
+        ..ctx
+    };
+    let mut renderer = Meanwhile {
+        cpu: CpuFrameRenderer::new(1),
+        then: Some(|| {
+            std::fs::remove_file(&second).unwrap();
+            let other = Source {
+                id: 1,
+                ..small("second.mov", 8)
+            };
+            other.write(&dir);
+        }),
+    };
+    let out = dir.join("film.mov");
+    let cancel = CancelToken::new();
+    let result = fc_export::export(&job(&seq, &out), &ctx, &mut renderer, None, &cancel);
+    match result.map(|r| r.output) {
+        Err(ExportError::Decode { path, message }) => {
+            assert_eq!(path, second);
+            assert!(message.contains("second") && message.contains("replaced"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Cancels the export when it opens an original, as if the person did then.
 #[derive(Debug)]
 struct CancelsOnOpening {

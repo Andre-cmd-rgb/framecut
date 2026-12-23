@@ -213,6 +213,9 @@ impl SourceResolver for Names {
     fn original(&self, _: MediaId) -> Option<ResolvedSource> {
         None
     }
+    fn unsupported_color(&self, _: MediaId) -> Option<String> {
+        None
+    }
     fn audio(&self, media: MediaId, _: bool) -> Option<AudioSource> {
         let (_, name) = self.media.iter().find(|(m, _)| *m == media)?;
         Some(AudioSource {

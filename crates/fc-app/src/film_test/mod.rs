@@ -437,7 +437,11 @@ impl Desk {
                 sequence,
                 marked: false,
                 resolver: Arc::new(CatalogResolver::build(catalog, profiles, false)),
-                media: Arc::new(crate::delivery::media_facts(&self.project, &self.library)),
+                media: Arc::new(crate::delivery::media_facts(
+                    &self.project,
+                    &self.media,
+                    &self.library,
+                )),
                 protected: crate::project_save::protected_paths(&self.project, []).into(),
             },
             preset,

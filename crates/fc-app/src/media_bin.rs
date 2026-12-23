@@ -446,28 +446,6 @@ impl Workspace {
         }
     }
 
-    /// Sources that were in use turned out to have a problem.
-    pub(crate) fn sources_failed(
-        &mut self,
-        found: Vec<(MediaId, SourceState)>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = HashSet::new();
-        for (id, state) in found {
-            // Unless it was relinked or read again meanwhile.
-            if self
-                .media_item(id)
-                .is_some_and(|m| m.state == SourceState::Ready)
-            {
-                self.source_failed(id, state);
-                changed.insert(id);
-            }
-        }
-        if !changed.is_empty() {
-            self.settle_sources(&changed, cx);
-        }
-    }
-
     /// Adds or refreshes the browser's item for a catalog entry, and has its poster made.
     pub(crate) fn catalog_changed(&mut self, id: MediaId) {
         let Some(entry) = self.library.catalog.get(id) else {
