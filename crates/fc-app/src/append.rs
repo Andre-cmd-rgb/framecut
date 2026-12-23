@@ -83,7 +83,7 @@ pub(crate) struct Refused {
     /// The clip it is about.
     pub clip: String,
     pub why: String,
-    place: Place,
+    pub place: Place,
 }
 
 impl std::fmt::Display for Refused {

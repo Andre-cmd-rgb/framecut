@@ -39,6 +39,8 @@ pub struct MediaDrag {
     over: Over,
     /// Later clips make room.
     insert: bool,
+    /// Why they can't go there, to read under their name.
+    refused: Option<String>,
 }
 
 /// What is held, as far as it decides where it can go.
@@ -87,6 +89,16 @@ fn over(
     (Over::On(onto, at), met)
 }
 
+/// Why clips can't be placed, in a line under their name: that of one clip isn't said again.
+fn under_name(refused: &Refused, clips: usize) -> String {
+    if clips > 1 {
+        return refused.to_string();
+    }
+    let mut why = refused.why.chars();
+    let first = why.next().map(char::to_uppercase);
+    first.into_iter().flatten().chain(why).collect()
+}
+
 impl Workspace {
     /// A press on a clip in the media browser: it is selected as ever, and held if the page
     /// has a timeline. Pressed as one of several selected, all of them are.
@@ -125,6 +137,7 @@ impl Workspace {
             holds: Holds::default(),
             over: Over::Away,
             insert: false,
+            refused: None,
         }));
     }
 
@@ -219,7 +232,12 @@ impl Workspace {
 
     /// Draws the lanes as a drop would leave them, or says why it is refused.
     fn preview_media(&mut self, cx: &mut Context<Self>) {
-        match self.held_media().and_then(|drag| self.plan_held(drag)) {
+        let plan = self.held_media().and_then(|drag| self.plan_held(drag));
+        let refused = plan.as_ref().and_then(|plan| plan.as_ref().err()).cloned();
+        if let Some(TimelineDrag::Media(drag)) = &mut self.tl.drag {
+            drag.refused = refused.map(|r| under_name(&r, drag.items.len()));
+        }
+        match plan {
             None => self.preview_edit(None, cx),
             Some(Ok(placing)) => self.preview_edit(Some(&placing.edit), cx),
             Some(Err(refused)) => {
@@ -297,8 +315,9 @@ impl Workspace {
     ) -> Option<(CursorStyle, Option<Div>)> {
         let drag = self.held_media()?;
         let lands = self.media_lands();
-        let note = match (drag.over, self.tl.edit.limit()) {
-            (_, Some(why)) => why.to_string(),
+        let why = drag.refused.as_deref().or(self.tl.edit.limit());
+        let note = match why {
+            Some(why) => why.to_string(),
             _ if drag.holds.picture && !drag.holds.sound => "Drop on a video track".to_string(),
             _ if drag.holds.sound && !drag.holds.picture => "Drop on an audio track".to_string(),
             _ => "Drop on a track".to_string(),
@@ -410,5 +429,19 @@ mod tests {
         assert_eq!(held(100.0, snap), (on(150), None));
         // Over the track headers: at the lanes' left edge.
         assert_eq!(held(-60.0, None), (on(100), None));
+    }
+
+    #[test]
+    fn the_reason_under_a_name_does_not_say_it_again() {
+        let refused = Refused {
+            clip: "Walk".to_string(),
+            why: "it is missing; relink it first".to_string(),
+            place: append::Place::Overwrite(Time::ZERO),
+        };
+        assert_eq!(under_name(&refused, 1), "It is missing; relink it first");
+        assert_eq!(
+            under_name(&refused, 3),
+            "Cannot place Walk: it is missing; relink it first"
+        );
     }
 }

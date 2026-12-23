@@ -514,6 +514,12 @@ TimelineDrag::Slip { clip, start_x, delta, limit: Option<EditError> }
 4. Preview fails: keep the last delta that passed; store the error in `limit`. The moving edge draws a 2 px `error` bar and the status bar shows the reason (0.3 G) for as long as the pointer is past the limit. Typical: `{clip} has no more frames on that side.`
 5. Release: apply the edit with the kept delta. Zero delta: nothing, no undo step.
 
+This replaces the hand-written clamps in `timeline_drag_move` (media length, neighbor, one frame minimum): the model's own checks decide, including handles under a transition, which the hand-written clamps don't know.
+
+Ripple preview draws every clip that shifts at its new place (from the preview sequence), not only the trimmed clip.
+
+Transitions during a trim drag: chips follow the preview. One that would be removed draws in the "would be removed" state (1.3); one that blocks the trim shows as the `limit` reason.
+
 **Several clips** (`ui/timeline/move_drag.rs`). Dragging one of the selected clips moves all of them, and with linked selection their partners, by the same time. Those of its kind also go the same number of tracks up or down, each from its own: if one has no track there, or a locked one, all stay on the tracks they are on and the status bar says why. It is one undo step, all or none: a clip that isn't selected and is in the way refuses it, as for one clip. Snapping looks at the grabbed clip's ends and at the first start and the last end of all that moves. Transitions between two of them go along. Pressing on a selected clip without dragging keeps the selection.
 
 **Media onto the timeline** (`ui/timeline/media_drag.rs`). A row or tile of the media browser, or the picture in the source viewer, dragged onto the lanes does what Append, Insert and Overwrite do (`append.rs`: the marked range, linked sound, the timeline's rate from the first shot), for the place under the pointer. It starts at the pointer's frame. It is one undo step; what was placed is selected, and the playhead and the viewer stay.
@@ -524,12 +530,6 @@ TimelineDrag::Slip { clip, start_x, delta, limit: Option<EditError> }
 - **Several selected** go in one after the other, in the browser's order. Pressed without a drag, the clip under the pointer is the only one selected when the button is let go.
 - **Refused:** a clip that is still being read, missing, replaced or without sound for an audio track, and a locked track, say why in the status bar and in the label at the pointer, which otherwise names what is held until it is over a place that takes it. Dropped there, nothing changes and the reason stays as a message.
 - Start and end snap (4.4). At the left and right edge of the lanes (28 px), the timeline scrolls, for the Toolbox's rows too. The wheel, zoom, `Esc` and a drop elsewhere are as for the Toolbox (1.6).
-
-This replaces the hand-written clamps in `timeline_drag_move` (media length, neighbor, one frame minimum): the model's own checks decide, including handles under a transition, which the hand-written clamps don't know.
-
-Ripple preview draws every clip that shifts at its new place (from the preview sequence), not only the trimmed clip.
-
-Transitions during a trim drag: chips follow the preview. One that would be removed draws in the "would be removed" state (1.3); one that blocks the trim shows as the `limit` reason.
 
 ### 4.3 Feedback in the viewer
 

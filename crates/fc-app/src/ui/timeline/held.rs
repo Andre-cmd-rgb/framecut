@@ -86,6 +86,11 @@ impl TimelineDrag {
 }
 
 impl Workspace {
+    /// Whether something is on its way to the timeline.
+    pub(crate) fn holds_something(&self) -> bool {
+        self.held_tool().is_some() || self.held_media().is_some()
+    }
+
     pub(super) fn timeline_view(&self) -> View {
         let tl = &self.tl;
         (self.page, tl.scale, tl.scroll_y, self.library_rev)

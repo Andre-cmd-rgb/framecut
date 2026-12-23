@@ -855,7 +855,10 @@ impl Workspace {
         // What stops the drag in progress comes before what happened earlier.
         let notice = match self.tl.edit.limit() {
             Some(limit) => Some(Notice::error(limit.to_string())),
-            None => self.notices.current().cloned(),
+            // An error of the last try isn't about this one.
+            None => (self.notices.current())
+                .filter(|n| !n.is_error() || !self.holds_something())
+                .cloned(),
         };
         let rate = crate::timecode::rate_label(self.rate());
         let khz = format!("{} kHz", self.sequence().audio_sample_rate() / 1000);
