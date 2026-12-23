@@ -905,9 +905,14 @@ impl Workspace {
 
     /// The frame on screen and how it was decoded, for the status bar.
     pub fn decode_status(&self) -> Option<DecodeStatus> {
-        let (gpu, width, height) = match self.shown? {
-            Shown::Gap | Shown::Graphics => return None,
-            Shown::Frame { gpu, width, height } => (gpu, width, height),
+        let Shown::Frame {
+            gpu,
+            fallback,
+            width,
+            height,
+        } = self.shown?
+        else {
+            return None;
         };
         let media = self.viewed_media();
         let source = media.and_then(|m| {
@@ -924,6 +929,7 @@ impl Workspace {
             source,
             size: (width, height),
             gpu,
+            fallback,
             preview: self.reduced_preview().map(|(_, h)| h),
             dropping: playing && self.health.dropping,
             proxy_at_hand: self.effective_quality() == Quality::Original

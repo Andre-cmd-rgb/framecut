@@ -17,8 +17,8 @@ use fc_gpu_d3d11::{
     Composition, D3d11Device, FileInput, RenderError, Renderer, Resources, SideInput,
 };
 use fc_media::{
-    ChromaSubsampling, ColorTags, CpuPlanes, FrameData, GpuApi, GpuSurface, NativeTexture,
-    PixelLayout, Rect, VideoFrame,
+    ChromaSubsampling, ColorTags, CpuPlanes, DecodePath, FrameData, GpuApi, GpuSurface,
+    NativeTexture, PixelLayout, Rect, VideoFrame, VideoSessionInfo,
 };
 use fc_playback::plan::{FramePool, TitleView};
 use fc_render::cpu::{self, SideSample};
@@ -33,6 +33,16 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown_Vtbl, Interface};
 
 use common::{device, skipped};
+
+/// How the pictures these tests make up were decoded.
+fn decoded() -> Arc<VideoSessionInfo> {
+    Arc::new(VideoSessionInfo {
+        provider: "test",
+        decoder: "made up".into(),
+        path: DecodePath::Software { threads: 1 },
+        fallback_reason: None,
+    })
+}
 
 const W: u32 = 64;
 const H: u32 = 36;
@@ -1569,6 +1579,7 @@ fn a_frame_plan_draws_as_its_composition() {
             frame: pool.lease(frame.clone()),
             rotation: 0,
             pixel_aspect: (1, 1),
+            decoded: decoded(),
         });
     }
     let mut looks = LookTable::new(&program, None);

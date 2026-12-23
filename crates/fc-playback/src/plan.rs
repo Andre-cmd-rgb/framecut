@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fc_core::{ClipId, MediaId, Rational, Time, TrackId};
+use fc_media::VideoSessionInfo;
 use fc_render::{Finish, PixelRect};
 use fc_timeline::TransitionId;
 
@@ -419,6 +420,8 @@ pub struct Picture {
     pub rotation: u16,
     /// Sample aspect ratio, width:height.
     pub pixel_aspect: (u32, u32),
+    /// How it was decoded, and why not on the GPU if it wasn't.
+    pub decoded: Arc<VideoSessionInfo>,
 }
 
 /// What a frame is drawn into.

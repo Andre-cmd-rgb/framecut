@@ -507,7 +507,9 @@ fn formats_the_gpu_rejects_are_remembered() {
         second.info().path,
         DecodePath::Software { threads: 8 }
     ));
-    let reason = second.info().fallback_reason.clone().unwrap_or_default();
+    let reason = second.info().fallback_reason.clone().expect("says why");
+    assert_eq!(reason.cause, fc_media::FallbackCause::Format);
+    let reason = reason.detail;
     assert!(reason.contains("earlier"), "{reason}");
     // And "require" fails at once instead of after a test decode.
     let err = provider

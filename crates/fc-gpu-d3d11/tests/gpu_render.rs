@@ -408,7 +408,9 @@ fn device_without_video_gets_cpu_frames_gpu() {
         ),
         "{info:?}"
     );
-    let reason = info.fallback_reason.clone().unwrap_or_default();
+    let reason = info.fallback_reason.clone().expect("says why");
+    assert_eq!(reason.cause, fc_media::FallbackCause::NotShared);
+    let reason = reason.detail;
     assert!(reason.contains("video support"), "{info:?}");
     let mut renderer = Renderer::new(dev).unwrap();
     let look = RenderLook {
